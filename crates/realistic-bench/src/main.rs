@@ -219,6 +219,9 @@ struct Config {
     strata_gc_min_epoch_copy_distance: Option<Epoch>,
     /// Overrides the planner's per-plan copy cap for dead-ref rewrites (bytes).
     strata_gc_max_copy_bytes_per_plan: Option<u64>,
+    /// Overrides the garbage ratio at which the planner considers a dead-ref rewrite (basis
+    /// points of the segment's bytes).
+    strata_gc_min_garbage_ratio_bps: Option<u16>,
     strata_gc_workers: Option<usize>,
     strata_lsm_partitions: Option<u32>,
     strata_memtable_max_age: Option<Duration>,
@@ -282,6 +285,7 @@ impl Config {
             strata_gc: true,
             strata_gc_min_epoch_copy_distance: None,
             strata_gc_max_copy_bytes_per_plan: None,
+            strata_gc_min_garbage_ratio_bps: None,
             strata_gc_workers: None,
             strata_lsm_partitions: None,
             strata_memtable_max_age: None,
@@ -421,6 +425,10 @@ impl Config {
                 "--strata-gc-max-copy-bytes-per-plan" => {
                     config.strata_gc_max_copy_bytes_per_plan =
                         Some(parse_size(&next_value(&mut args, &arg)?)? as u64)
+                }
+                "--strata-gc-min-garbage-ratio-percent" => {
+                    let percent = parse_percent(&next_value(&mut args, &arg)?)?;
+                    config.strata_gc_min_garbage_ratio_bps = Some((percent * 100.0).round() as u16)
                 }
                 "--strata-gc-workers" => {
                     config.strata_gc_workers =
@@ -613,6 +621,11 @@ impl Config {
         if self.strata_gc_max_copy_bytes_per_plan.is_some() && self.engine != EngineKind::Strata {
             return Err("--strata-gc-max-copy-bytes-per-plan requires --engine strata".to_owned());
         }
+        if self.strata_gc_min_garbage_ratio_bps.is_some() && self.engine != EngineKind::Strata {
+            return Err(
+                "--strata-gc-min-garbage-ratio-percent requires --engine strata".to_owned(),
+            );
+        }
         if self.relocation_profile_reads > 0 && self.relocation_profile_timeout.is_zero() {
             return Err("--relocation-profile-timeout must be non-zero".to_owned());
         }
@@ -643,6 +656,9 @@ impl Config {
         }
         if let Some(cap) = self.strata_gc_max_copy_bytes_per_plan {
             gc_planner_config.max_copy_bytes_per_plan = cap;
+        }
+        if let Some(ratio) = self.strata_gc_min_garbage_ratio_bps {
+            gc_planner_config.min_garbage_ratio_bps = ratio;
         }
         StrataStoreConfig {
             root_dir: self.root_dir.clone(),
@@ -2967,6 +2983,11 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 planner.max_copy_bytes_per_plan
             );
             println!(
+                "strata_gc_min_garbage_ratio_bps={}",
+                planner.min_garbage_ratio_bps
+            );
+            println!("strata_gc_min_reclaim_bytes={}", planner.min_reclaim_bytes);
+            println!(
                 "relocation_profile_reads={}",
                 config.relocation_profile_reads
             );
@@ -4178,6 +4199,8 @@ strata:
   --strata-gc <true|false>
   --strata-gc-min-epoch-copy-distance <epochs>
                                            minimum distance considered far for L0 usefulness and exact routing
+  --strata-gc-min-garbage-ratio-percent <percent>
+                                           share of a segment that must be garbage before a dead-ref rewrite; default 60
   --strata-gc-workers <count>            GC workers started and admitted initially; default 1
   --strata-lsm-partitions <count>        hash partitions for the main and relocation LSMs; default 1
   --strata-memtable-max-age <time>       oldest an LSM memtable grows before it flushes; default 1s
