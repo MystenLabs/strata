@@ -34,7 +34,10 @@ use crate::{
     },
     gc_rate_limiter::GcIoLimiter,
     layout::segment_path,
-    maintenance::{GarbageLogSweeper, LsmCompactor, LsmFlusher, WalReclaimWorker, garbage_log_dir},
+    maintenance::{
+        GarbageLogSweeper, LsmCompactor, LsmFlusher, RelocationCompactor, WalReclaimWorker,
+        garbage_log_dir,
+    },
     reader_cache::SegmentReaderCache,
     recovery::{
         publish_recovered_store_checkpoint, reconcile_orphan_ingest_segment_files,
@@ -208,12 +211,30 @@ impl StrataStore {
             recovered_frozen_memtables |= !lsm.frozen_generations(partition)?.is_empty();
         }
         let (lsm_compact_tx, lsm_compact_rx) = mpsc::channel();
-        let lsm_compactor = LsmCompactor {
+        let relocation_view_lock = Arc::new(parking_lot::RwLock::new(()));
+        let (relocation_compact_tx, relocation_compact_rx) = mpsc::channel();
+        let relocation_compactor = RelocationCompactor {
             index: index.clone(),
             lsm: Arc::downgrade(&lsm),
             relocations: Arc::downgrade(&relocations),
             relocation_cache: Arc::downgrade(&relocation_cache),
             durable_relocation_lsn: Arc::clone(&durable_relocation_lsn),
+            relocation_view_lock: Arc::clone(&relocation_view_lock),
+            compaction_pause_lock: Arc::clone(&compaction_pause_lock),
+            stop_rx: relocation_compact_rx,
+            store_halt: store_halt.clone(),
+            metrics: metrics.clone(),
+            obsolete: Vec::new(),
+        };
+        let relocation_compact_handle = thread::Builder::new()
+            .name(format!("strata-reloc-compact-{}", config.namespace))
+            .spawn(move || relocation_compactor.run())
+            .map_err(|source| Error::ThreadSpawn { source })?;
+        let lsm_compactor = LsmCompactor {
+            index: index.clone(),
+            lsm: Arc::downgrade(&lsm),
+            relocations: Arc::downgrade(&relocations),
+            relocation_view_lock: Arc::clone(&relocation_view_lock),
             garbage_log_dir: garbage_log_dir(&config),
             compaction_pause_lock: Arc::clone(&compaction_pause_lock),
             relocation_activations: Arc::clone(&relocation_activations),
@@ -416,6 +437,8 @@ impl StrataStore {
             wal_reclaim_tx: Some(wal_reclaim_tx),
             lsm_flush_handle: Some(lsm_flush_handle),
             lsm_compact_handle: Some(lsm_compact_handle),
+            relocation_compact_tx: Some(relocation_compact_tx),
+            relocation_compact_handle: Some(relocation_compact_handle),
             wal_reclaim_handle: Some(wal_reclaim_handle),
             lsm_sync_handles,
             garbage_sweep_tx: Some(garbage_sweep_tx),

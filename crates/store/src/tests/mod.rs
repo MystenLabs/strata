@@ -785,6 +785,14 @@ async fn relocation_compaction_reclaims_dead_destinations_and_reopens_current_by
         .unwrap()
         .join()
         .unwrap();
+    store.store.relocation_compact_tx.take();
+    store
+        .store
+        .relocation_compact_handle
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
     // The production GC path writes these relocation records through WriteCoordinator. This test
     // drives compaction directly, so keep a store WAL open and mirror that one production step.
     // It is deliberately the *store* WAL; the relocation LSM has no private log.
@@ -932,13 +940,7 @@ async fn relocation_compaction_reclaims_dead_destinations_and_reopens_current_by
             .unwrap()
             .is_some()
     );
-    flush_relocation_lsm(
-        store.index(),
-        &store.relocations,
-        &store.relocation_cache,
-        &metrics,
-    )
-    .unwrap();
+    flush_relocation_lsm(store.index(), &store.relocations).unwrap();
     compact_relocation_lsm(
         store.index(),
         &store.relocations,
@@ -1037,13 +1039,7 @@ async fn relocation_compaction_reclaims_dead_destinations_and_reopens_current_by
             .unwrap()
             .is_some()
     );
-    flush_relocation_lsm(
-        store.index(),
-        &store.relocations,
-        &store.relocation_cache,
-        &metrics,
-    )
-    .unwrap();
+    flush_relocation_lsm(store.index(), &store.relocations).unwrap();
     assert_eq!(
         store.relocations.lsm().manifest().partitions[&0]
             .patches
@@ -5108,6 +5104,14 @@ async fn relocation_patch_tier_merges_patches_without_rewriting_the_base() {
     store
         .store
         .lsm_compact_handle
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
+    store.store.relocation_compact_tx.take();
+    store
+        .store
+        .relocation_compact_handle
         .take()
         .unwrap()
         .join()

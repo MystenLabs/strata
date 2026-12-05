@@ -7,7 +7,9 @@
 use std::sync::Weak;
 
 use super::*;
-use crate::maintenance::{LsmCompactor, RelocationViewStep};
+use crate::maintenance::{
+    LsmCompactor, RelocationCompactionShape, RelocationViewStep, compact_relocation_lsm_partition,
+};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -100,13 +102,15 @@ fn move_then_delete(store: &StandaloneStore, key: &BlobKey) -> RecordRef {
 
 /// A blob compactor over `store` that runs when the test says so. It has its own pause lock, so
 /// it runs while the store's own compactor is paused.
-fn compactor(store: &StandaloneStore) -> LsmCompactor {
+fn compactor(
+    store: &StandaloneStore,
+    relocation_view_lock: Arc<parking_lot::RwLock<()>>,
+) -> LsmCompactor {
     LsmCompactor {
         index: store.index().clone(),
         lsm: Weak::clone(&store.store.lsm),
         relocations: Arc::downgrade(&store.relocations),
-        relocation_cache: Arc::downgrade(&store.relocation_cache),
-        durable_relocation_lsn: Arc::clone(&store.durable_relocation_lsn),
+        relocation_view_lock,
         garbage_log_dir: garbage_log_dir(store.config()),
         compaction_pause_lock: Arc::default(),
         relocation_activations: Arc::clone(&store.relocation_activations),
@@ -148,7 +152,7 @@ fn a_pass_starting_during_a_gc_publication_does_not_lose_the_move() {
     let copied = copy_for_next_move(&store);
     let pass = Arc::new(Mutex::new(None));
     *store.relocation_activations.after_record.0.lock().unwrap() = Some(Box::new({
-        let mut compactor = compactor(&store);
+        let mut compactor = compactor(&store, Arc::default());
         let lsm = store.lsm().unwrap();
         let pass = Arc::clone(&pass);
         move || {
@@ -172,6 +176,75 @@ fn a_pass_starting_during_a_gc_publication_does_not_lose_the_move() {
 
     assert_ne!(first_copy.segment_id, second_copy.segment_id);
     assert_retired(&store, second_copy);
+}
+
+/// A relocation merge keeps only the newest place of each record. If it became visible between a
+/// pass sampling its watermark and pinning its scan, a record moved before the watermark and again
+/// after it would have no row the pass may read, and no entry that starts where the pass thinks
+/// the record is. The view lock makes the merge wait.
+#[test]
+fn a_relocation_merge_waits_for_a_pass_that_is_fixing_its_view() {
+    let dir = tempdir().unwrap();
+    let (store, key) = open_with_one_record(dir.path());
+    let store = Arc::new(store);
+    // Declared after the store: dropping the store joins the compactors this lock holds still.
+    let pause = Arc::clone(&store.compaction_pause_lock);
+    let _paused = pause.write();
+    let first_copy = move_then_delete(&store, &key);
+
+    let view_lock = Arc::new(parking_lot::RwLock::new(()));
+    let mut pass = compactor(&store, Arc::clone(&view_lock));
+    let (outcome_tx, outcome_rx) = mpsc::channel();
+    pass.view_hook = Some(Box::new({
+        let (store, key) = (Arc::clone(&store), key.clone());
+        move |step| {
+            if step != RelocationViewStep::Sampled {
+                return;
+            }
+            let copied = copy_for_next_move(&store);
+            let second_copy =
+                destination_of(&store.publish_prepared_gc_copy(copied).unwrap(), &key);
+            let merge = thread::spawn({
+                let (store, view_lock) = (Arc::clone(&store), Arc::clone(&view_lock));
+                move || {
+                    compact_relocation_lsm_partition(
+                        store.index(),
+                        &store.relocations,
+                        &store.relocation_cache,
+                        &StrataStoreMetrics::default(),
+                        0,
+                        RelocationCompactionShape::Partial,
+                        &view_lock,
+                        &mut Vec::new(),
+                    )
+                }
+            });
+            // A writer that waits for this pass's shared lock already turns new readers away.
+            wait_until("the merge to finish or to wait for the pass", || {
+                merge.is_finished() || view_lock.try_read().is_none()
+            });
+            let waited = !merge.is_finished();
+            outcome_tx.send((second_copy, waited, merge)).unwrap();
+        }
+    }));
+    let lsm = store.lsm().unwrap();
+    pass.compact_partition(&lsm, 0, true).unwrap();
+    drop(pass);
+
+    let (second_copy, waited, merge) = outcome_rx.recv_timeout(PATIENCE).unwrap();
+    assert!(merge.join().unwrap().unwrap(), "the merge had work to do");
+    assert_eq!(
+        store.relocations.lsm().manifest().partitions[&0]
+            .patches
+            .len(),
+        1
+    );
+    assert_ne!(first_copy.segment_id, second_copy.segment_id);
+    assert_retired(&store, second_copy);
+    assert!(
+        waited,
+        "the merge was published while the pass fixed its view"
+    );
 }
 
 /// A tier merge folds patches without the base. It can hold a put whose record GC has already
@@ -223,7 +296,7 @@ fn a_tier_merge_retires_the_current_copy_of_a_moved_record() {
     let lsm = store.lsm().unwrap();
     let patches = || lsm.manifest().partitions[&0].patches.len();
     assert_eq!(patches(), 4);
-    let mut pass = compactor(&store);
+    let mut pass = compactor(&store, Arc::default());
     pass.compact_partition(&lsm, 0, false).unwrap();
     assert_eq!(patches(), 1, "the pass was a tier merge");
     pass.compact_partition(&lsm, 0, true).unwrap();
