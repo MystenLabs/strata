@@ -222,6 +222,10 @@ struct Config {
     /// Overrides the garbage ratio at which the planner considers a dead-ref rewrite (basis
     /// points of the segment's bytes).
     strata_gc_min_garbage_ratio_bps: Option<u16>,
+    /// Overrides how many sources the planner may pack into one dead-ref rewrite.
+    strata_gc_max_dead_ref_sources: Option<usize>,
+    /// Overrides the collector's I/O budget (bytes per second, reads and writes together).
+    strata_gc_io_bytes_per_sec: Option<u64>,
     strata_gc_workers: Option<usize>,
     strata_lsm_partitions: Option<u32>,
     strata_memtable_max_age: Option<Duration>,
@@ -286,6 +290,8 @@ impl Config {
             strata_gc_min_epoch_copy_distance: None,
             strata_gc_max_copy_bytes_per_plan: None,
             strata_gc_min_garbage_ratio_bps: None,
+            strata_gc_max_dead_ref_sources: None,
+            strata_gc_io_bytes_per_sec: None,
             strata_gc_workers: None,
             strata_lsm_partitions: None,
             strata_memtable_max_age: None,
@@ -429,6 +435,14 @@ impl Config {
                 "--strata-gc-min-garbage-ratio-percent" => {
                     let percent = parse_percent(&next_value(&mut args, &arg)?)?;
                     config.strata_gc_min_garbage_ratio_bps = Some((percent * 100.0).round() as u16)
+                }
+                "--strata-gc-max-dead-ref-sources" => {
+                    config.strata_gc_max_dead_ref_sources =
+                        Some(parse_nonzero_usize(&next_value(&mut args, &arg)?)?)
+                }
+                "--strata-gc-io-bytes-per-sec" => {
+                    config.strata_gc_io_bytes_per_sec =
+                        Some(parse_size(&next_value(&mut args, &arg)?)? as u64)
                 }
                 "--strata-gc-workers" => {
                     config.strata_gc_workers =
@@ -626,6 +640,15 @@ impl Config {
                 "--strata-gc-min-garbage-ratio-percent requires --engine strata".to_owned(),
             );
         }
+        if self.strata_gc_max_dead_ref_sources.is_some() && self.engine != EngineKind::Strata {
+            return Err("--strata-gc-max-dead-ref-sources requires --engine strata".to_owned());
+        }
+        if self.strata_gc_io_bytes_per_sec.is_some() && self.engine != EngineKind::Strata {
+            return Err("--strata-gc-io-bytes-per-sec requires --engine strata".to_owned());
+        }
+        if self.strata_gc_io_bytes_per_sec == Some(0) {
+            return Err("--strata-gc-io-bytes-per-sec must be non-zero".to_owned());
+        }
         if self.relocation_profile_reads > 0 && self.relocation_profile_timeout.is_zero() {
             return Err("--relocation-profile-timeout must be non-zero".to_owned());
         }
@@ -648,6 +671,7 @@ impl Config {
                 max_exact_epoch_extension_count: 1,
                 min_join_output_bytes: u64::MAX,
                 max_join_sources: 2,
+                max_dead_ref_sources: 1,
             }
         };
         if let Some(distance) = self.strata_gc_min_epoch_copy_distance {
@@ -659,6 +683,9 @@ impl Config {
         }
         if let Some(ratio) = self.strata_gc_min_garbage_ratio_bps {
             gc_planner_config.min_garbage_ratio_bps = ratio;
+        }
+        if let Some(sources) = self.strata_gc_max_dead_ref_sources {
+            gc_planner_config.max_dead_ref_sources = sources;
         }
         StrataStoreConfig {
             root_dir: self.root_dir.clone(),
@@ -684,7 +711,9 @@ impl Config {
                 .unwrap_or(DEFAULT_GC_INITIAL_WORKER_COUNT),
             gc_tuning_window_cycles: DEFAULT_GC_TUNING_WINDOW_CYCLES,
             gc_sync_impact_threshold: DEFAULT_GC_SYNC_IMPACT_THRESHOLD,
-            gc_io_bytes_per_sec: STRATA_GC_IO_BYTES_PER_SEC,
+            gc_io_bytes_per_sec: self
+                .strata_gc_io_bytes_per_sec
+                .unwrap_or(STRATA_GC_IO_BYTES_PER_SEC),
             gc_min_io_bytes_per_sec: DEFAULT_GC_MIN_IO_BYTES_PER_SEC,
             gc_planner_config,
             shard_drop_gc_drain_timeout: DEFAULT_SHARD_DROP_GC_DRAIN_TIMEOUT,
@@ -2988,6 +3017,14 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             );
             println!("strata_gc_min_reclaim_bytes={}", planner.min_reclaim_bytes);
             println!(
+                "strata_gc_max_dead_ref_sources={}",
+                planner.max_dead_ref_sources
+            );
+            println!(
+                "strata_gc_io_bytes_per_sec={}",
+                config.store_config().gc_io_bytes_per_sec
+            );
+            println!(
                 "relocation_profile_reads={}",
                 config.relocation_profile_reads
             );
@@ -3602,6 +3639,7 @@ fn prepare_relocation_profile(
         max_exact_epoch_extension_count: 0,
         min_join_output_bytes: u64::MAX,
         max_join_sources: 2,
+        max_dead_ref_sources: 1,
     });
     while Instant::now() < deadline {
         let deleted = store
@@ -4201,6 +4239,9 @@ strata:
                                            minimum distance considered far for L0 usefulness and exact routing
   --strata-gc-min-garbage-ratio-percent <percent>
                                            share of a segment that must be garbage before a dead-ref rewrite; default 60
+  --strata-gc-max-dead-ref-sources <count>
+                                           segments the planner may pack into one dead-ref rewrite; default 1
+  --strata-gc-io-bytes-per-sec <size>    collector I/O budget, reads and writes together; default 1GiB
   --strata-gc-workers <count>            GC workers started and admitted initially; default 1
   --strata-lsm-partitions <count>        hash partitions for the main and relocation LSMs; default 1
   --strata-memtable-max-age <time>       oldest an LSM memtable grows before it flushes; default 1s
@@ -4337,6 +4378,36 @@ mod tests {
         assert_eq!(planner.min_l0_rewrite_epoch_distance, 6);
         assert_eq!(planner.min_l0_rewrite_useful_ratio_bps, 6_600);
         assert_eq!(planner.min_exact_epoch_distance, 6);
+    }
+
+    #[test]
+    fn dead_ref_packing_and_gc_io_budget_reach_the_store_config() {
+        let parse = |extra: &[&str]| {
+            Config::parse(
+                ["--engine", "strata", "--root", "/tmp/realistic"]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .map(str::to_owned),
+            )
+        };
+
+        let defaults = parse(&[]).expect("defaults should parse").store_config();
+        assert_eq!(defaults.gc_planner_config.max_dead_ref_sources, 1);
+        assert_eq!(defaults.gc_io_bytes_per_sec, STRATA_GC_IO_BYTES_PER_SEC);
+
+        let tuned = parse(&[
+            "--strata-gc-max-dead-ref-sources",
+            "4",
+            "--strata-gc-io-bytes-per-sec",
+            "2GiB",
+        ])
+        .expect("collector overrides should parse")
+        .store_config();
+        assert_eq!(tuned.gc_planner_config.max_dead_ref_sources, 4);
+        assert_eq!(tuned.gc_io_bytes_per_sec, 2 << 30);
+
+        assert!(parse(&["--strata-gc-max-dead-ref-sources", "0"]).is_err());
+        assert!(parse(&["--strata-gc-io-bytes-per-sec", "0"]).is_err());
     }
 
     #[test]

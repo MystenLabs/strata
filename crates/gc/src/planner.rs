@@ -74,6 +74,14 @@ pub struct GcPlannerConfig {
     /// This bounds publish complexity. The executor will eventually need to validate every copied
     /// source ref before making a multi-source move visible.
     pub max_join_sources: usize,
+    /// Maximum number of sources in one DeadRef plan.
+    ///
+    /// One keeps every dead ref rewrite to a single source. A larger value packs rewrite
+    /// candidates, best first, into plans of up to this many sources and at most
+    /// `max_copy_bytes_per_plan` copied bytes. Publication runs one plan at a time and costs
+    /// about the same whatever the plan carries, so a collector that falls behind on a high
+    /// rewrite rate can retire several sources per publication instead of one.
+    pub max_dead_ref_sources: usize,
 }
 
 impl Default for GcPlannerConfig {
@@ -90,6 +98,7 @@ impl Default for GcPlannerConfig {
             max_exact_epoch_extension_count: 1,
             min_join_output_bytes: 128 * 1024 * 1024,
             max_join_sources: 8,
+            max_dead_ref_sources: 1,
         }
     }
 }
@@ -525,8 +534,10 @@ impl GcPlanner {
             })
     }
 
+    /// Sources that clear both DeadRef gates become rewrite plans: one plan per source, or, with
+    /// `max_dead_ref_sources` above one, plans that pack several sources.
     fn dead_ref_candidates(&self, snapshot: &GcSnapshot) -> Vec<GcPlan> {
-        snapshot
+        let mut candidates = snapshot
             .segments
             .iter()
             .filter(|segment| segment.eligible_source(snapshot.published_lsn))
@@ -535,24 +546,53 @@ impl GcPlanner {
             .filter(|segment| {
                 garbage_ratio_bps(&segment.summary) >= self.config.min_garbage_ratio_bps
             })
-            .filter_map(|segment| {
-                let copied_bytes = segment.summary.live_bytes;
-                if copied_bytes > self.config.max_copy_bytes_per_plan {
-                    return None;
-                }
-                let routes = self.route_segment_live_bytes(snapshot, segment);
-                Some(GcPlan {
-                    scenario: GcScenario::DeadRef,
-                    action: GcAction::MoveLiveBytes {
-                        source_segment_id: segment.segment_id(),
-                        routes,
-                    },
-                    copied_bytes,
-                    expected_reclaim_bytes: segment.summary.garbage_bytes(),
-                    score: score_rewrite(segment.summary.garbage_bytes(), copied_bytes, 2_000),
-                })
+            .filter(|segment| segment.summary.live_bytes <= self.config.max_copy_bytes_per_plan)
+            .map(|segment| DeadRefCandidate {
+                source_segment_id: segment.segment_id(),
+                routes: self.route_segment_live_bytes(snapshot, segment),
+                copied_bytes: segment.summary.live_bytes,
+                reclaim_bytes: segment.summary.garbage_bytes(),
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if self.config.max_dead_ref_sources <= 1 {
+            return candidates
+                .into_iter()
+                .map(DeadRefCandidate::into_plan)
+                .collect();
+        }
+
+        // Best first, so a pack groups sources of similar value and the first plan still drains
+        // the deadest sources. Segment id breaks ties to keep the packing deterministic.
+        candidates.sort_by(|left, right| {
+            right
+                .score()
+                .cmp(&left.score())
+                .then_with(|| left.source_segment_id.cmp(&right.source_segment_id))
+        });
+        let mut plans = Vec::new();
+        let mut pack: Vec<DeadRefCandidate> = Vec::new();
+        let mut pack_bytes = 0_u64;
+        for candidate in candidates {
+            // A multi-source action names its sources through their routes. A source with no
+            // routes (every live record is already dead by the clock) keeps its own plan.
+            if candidate.routes.is_empty() {
+                plans.push(candidate.into_plan());
+                continue;
+            }
+            let full = pack.len() >= self.config.max_dead_ref_sources
+                || pack_bytes.saturating_add(candidate.copied_bytes)
+                    > self.config.max_copy_bytes_per_plan;
+            if full && !pack.is_empty() {
+                plans.push(dead_ref_pack_plan(std::mem::take(&mut pack)));
+                pack_bytes = 0;
+            }
+            pack_bytes = pack_bytes.saturating_add(candidate.copied_bytes);
+            pack.push(candidate);
+        }
+        if !pack.is_empty() {
+            plans.push(dead_ref_pack_plan(pack));
+        }
+        plans
     }
 
     fn join_multiple_candidates(&self, snapshot: &GcSnapshot) -> Vec<GcPlan> {
@@ -771,6 +811,58 @@ impl GcPlanner {
     }
 }
 
+/// One source that cleared the DeadRef gates, before it is turned into a plan or packed.
+#[derive(Debug)]
+struct DeadRefCandidate {
+    source_segment_id: SegmentId,
+    routes: Vec<RouteEstimate>,
+    copied_bytes: u64,
+    reclaim_bytes: u64,
+}
+
+impl DeadRefCandidate {
+    fn score(&self) -> i128 {
+        score_rewrite(self.reclaim_bytes, self.copied_bytes, 2_000)
+    }
+
+    fn into_plan(self) -> GcPlan {
+        let score = self.score();
+        GcPlan {
+            scenario: GcScenario::DeadRef,
+            action: GcAction::MoveLiveBytes {
+                source_segment_id: self.source_segment_id,
+                routes: self.routes,
+            },
+            copied_bytes: self.copied_bytes,
+            expected_reclaim_bytes: self.reclaim_bytes,
+            score,
+        }
+    }
+}
+
+/// Turns a non-empty pack of DeadRef candidates into one plan. A pack of one keeps the
+/// single-source action, so a lone candidate plans exactly as it does without packing.
+fn dead_ref_pack_plan(mut pack: Vec<DeadRefCandidate>) -> GcPlan {
+    if pack.len() == 1 {
+        return pack.remove(0).into_plan();
+    }
+    let copied_bytes = pack
+        .iter()
+        .fold(0_u64, |total, c| total.saturating_add(c.copied_bytes));
+    let expected_reclaim_bytes = pack
+        .iter()
+        .fold(0_u64, |total, c| total.saturating_add(c.reclaim_bytes));
+    GcPlan {
+        scenario: GcScenario::DeadRef,
+        action: GcAction::MoveLiveBytesFromSources {
+            routes: pack.into_iter().flat_map(|c| c.routes).collect(),
+        },
+        copied_bytes,
+        expected_reclaim_bytes,
+        score: score_rewrite(expected_reclaim_bytes, copied_bytes, 2_000),
+    }
+}
+
 fn garbage_ratio_bps(summary: &SegmentGcSummary) -> u16 {
     ratio_bps(summary.garbage_bytes(), summary.total_bytes)
 }
@@ -812,6 +904,7 @@ mod tests {
             max_exact_epoch_extension_count: 1,
             min_join_output_bytes: 100,
             max_join_sources: 4,
+            max_dead_ref_sources: 1,
         })
     }
 
@@ -1034,6 +1127,7 @@ mod tests {
             max_exact_epoch_extension_count: 1,
             min_join_output_bytes: 100,
             max_join_sources: 4,
+            max_dead_ref_sources: 1,
         });
         let mut segment_summary = summary(2_000, 1_500, 0);
         add_epoch_bucket(&mut segment_summary, 20, 1_500, 1);
@@ -1180,6 +1274,7 @@ mod tests {
             max_exact_epoch_extension_count: 1,
             min_join_output_bytes: 100,
             max_join_sources: 4,
+            max_dead_ref_sources: 1,
         });
         let mut segment_summary = summary(3_000, 1_500, 1_500);
         add_epoch_bucket(&mut segment_summary, 50, 1_500, 1);
@@ -1193,6 +1288,118 @@ mod tests {
                 )]))
                 .is_none()
         );
+    }
+
+    /// A spillover segment whose live bytes all have an unknown lifetime, as on a workload that
+    /// deletes explicitly: its only route is to spillover.
+    fn unknown_lifetime_segment(segment_id: SegmentId, total: u64, live: u64) -> SegmentSnapshot {
+        let mut segment_summary = summary(total, live, total - live);
+        segment_summary.unknown_lifetime_bytes = live;
+        segment_summary.unknown_lifetime_ref_count = 1;
+        sealed_segment(segment_id, PlacementClass::Spillover, segment_summary)
+    }
+
+    fn packing_planner(max_dead_ref_sources: usize) -> GcPlanner {
+        GcPlanner::new(GcPlannerConfig {
+            max_dead_ref_sources,
+            ..planner().config().clone()
+        })
+    }
+
+    fn plan_sources(plan: &GcPlan) -> Vec<SegmentId> {
+        match &plan.action {
+            GcAction::MoveLiveBytes {
+                source_segment_id, ..
+            } => vec![*source_segment_id],
+            GcAction::MoveLiveBytesFromSources { routes } => {
+                routes.iter().map(|route| route.source_segment_id).collect()
+            }
+            other => panic!("not a copy action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dead_ref_plans_one_source_each_by_default() {
+        let plans = planner().plans(&snapshot(vec![
+            unknown_lifetime_segment(1, 400, 100),
+            unknown_lifetime_segment(2, 400, 150),
+            unknown_lifetime_segment(3, 400, 200),
+        ]));
+
+        assert_eq!(plans.len(), 3);
+        for (plan, source) in plans.iter().zip([1, 2, 3]) {
+            assert_eq!(plan.scenario, GcScenario::DeadRef);
+            assert!(matches!(plan.action, GcAction::MoveLiveBytes { .. }));
+            assert_eq!(plan_sources(plan), vec![source]);
+        }
+    }
+
+    #[test]
+    fn dead_ref_packs_sources_best_first_up_to_the_source_limit() {
+        // Listed worst first: packing must order by score, not by position in the snapshot.
+        let plans = packing_planner(2).plans(&snapshot(vec![
+            unknown_lifetime_segment(3, 400, 200),
+            unknown_lifetime_segment(2, 400, 150),
+            unknown_lifetime_segment(1, 400, 100),
+        ]));
+
+        assert_eq!(plans.len(), 2);
+        let packed = &plans[0];
+        assert_eq!(packed.scenario, GcScenario::DeadRef);
+        assert!(matches!(
+            packed.action,
+            GcAction::MoveLiveBytesFromSources { .. }
+        ));
+        assert_eq!(plan_sources(packed), vec![1, 2]);
+        assert_eq!(packed.copied_bytes, 250);
+        assert_eq!(packed.expected_reclaim_bytes, 550);
+        // The executor's route table accepts the pack and routes each source's live bytes.
+        let selector = crate::GcCopySelector::new(packed).unwrap();
+        assert_eq!(selector.expected_bytes(), 250);
+        for source in [1, 2] {
+            assert_eq!(
+                selector.destination_for(source, None),
+                Some(DestinationClass::Spillover)
+            );
+        }
+        assert_eq!(selector.destination_for(3, None), None);
+
+        // The source left over keeps the single-source action.
+        assert!(matches!(plans[1].action, GcAction::MoveLiveBytes { .. }));
+        assert_eq!(plan_sources(&plans[1]), vec![3]);
+        assert_eq!(plans[1].copied_bytes, 200);
+    }
+
+    #[test]
+    fn dead_ref_pack_stays_within_the_copy_cap() {
+        // The cap is 1,000 bytes: two sources of 400 live bytes fit, a third does not.
+        let plans = packing_planner(8).plans(&snapshot(vec![
+            unknown_lifetime_segment(1, 1_000, 400),
+            unknown_lifetime_segment(2, 1_000, 400),
+            unknown_lifetime_segment(3, 1_000, 400),
+        ]));
+
+        assert_eq!(plans.len(), 2);
+        assert_eq!(plan_sources(&plans[0]), vec![1, 2]);
+        assert_eq!(plans[0].copied_bytes, 800);
+        assert_eq!(plan_sources(&plans[1]), vec![3]);
+    }
+
+    #[test]
+    fn dead_ref_pack_skips_claimed_and_ineligible_sources() {
+        let mut claimed = unknown_lifetime_segment(1, 400, 100);
+        claimed.claimed = true;
+        // Below the 50% garbage gate.
+        let too_live = unknown_lifetime_segment(2, 400, 300);
+        let plans = packing_planner(4).plans(&snapshot(vec![
+            claimed,
+            too_live,
+            unknown_lifetime_segment(3, 400, 100),
+            unknown_lifetime_segment(4, 400, 100),
+        ]));
+
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plan_sources(&plans[0]), vec![3, 4]);
     }
 
     #[test]
