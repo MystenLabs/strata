@@ -226,6 +226,10 @@ struct Config {
     strata_gc_max_dead_ref_sources: Option<usize>,
     /// Overrides the collector's I/O budget (bytes per second, reads and writes together).
     strata_gc_io_bytes_per_sec: Option<u64>,
+    /// Overrides the index's full-pass floor: the bytes of patches at which a partition is folded
+    /// into its base while a tenth of the base is smaller. Full passes are where deletes turn into
+    /// garbage the collector can see, so this sets how stale the collector's view may get.
+    strata_lsm_compaction_patch_bytes: Option<u64>,
     strata_gc_workers: Option<usize>,
     strata_lsm_partitions: Option<u32>,
     strata_memtable_max_age: Option<Duration>,
@@ -292,6 +296,7 @@ impl Config {
             strata_gc_min_garbage_ratio_bps: None,
             strata_gc_max_dead_ref_sources: None,
             strata_gc_io_bytes_per_sec: None,
+            strata_lsm_compaction_patch_bytes: None,
             strata_gc_workers: None,
             strata_lsm_partitions: None,
             strata_memtable_max_age: None,
@@ -442,6 +447,10 @@ impl Config {
                 }
                 "--strata-gc-io-bytes-per-sec" => {
                     config.strata_gc_io_bytes_per_sec =
+                        Some(parse_size(&next_value(&mut args, &arg)?)? as u64)
+                }
+                "--strata-lsm-compaction-patch-bytes" => {
+                    config.strata_lsm_compaction_patch_bytes =
                         Some(parse_size(&next_value(&mut args, &arg)?)? as u64)
                 }
                 "--strata-gc-workers" => {
@@ -649,6 +658,12 @@ impl Config {
         if self.strata_gc_io_bytes_per_sec == Some(0) {
             return Err("--strata-gc-io-bytes-per-sec must be non-zero".to_owned());
         }
+        if self.strata_lsm_compaction_patch_bytes.is_some() && self.engine != EngineKind::Strata {
+            return Err("--strata-lsm-compaction-patch-bytes requires --engine strata".to_owned());
+        }
+        if self.strata_lsm_compaction_patch_bytes == Some(0) {
+            return Err("--strata-lsm-compaction-patch-bytes must be non-zero".to_owned());
+        }
         if self.relocation_profile_reads > 0 && self.relocation_profile_timeout.is_zero() {
             return Err("--relocation-profile-timeout must be non-zero".to_owned());
         }
@@ -697,7 +712,9 @@ impl Config {
             lsm_partition_count: self
                 .strata_lsm_partitions
                 .unwrap_or(store::DEFAULT_LSM_PARTITION_COUNT),
-            lsm_compaction_patch_bytes: store::DEFAULT_LSM_COMPACTION_PATCH_BYTES,
+            lsm_compaction_patch_bytes: self
+                .strata_lsm_compaction_patch_bytes
+                .unwrap_or(store::DEFAULT_LSM_COMPACTION_PATCH_BYTES),
             lsm_memtable_max_age: self
                 .strata_memtable_max_age
                 .unwrap_or(store::DEFAULT_LSM_MEMTABLE_MAX_AGE),
@@ -3025,6 +3042,10 @@ async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 config.store_config().gc_io_bytes_per_sec
             );
             println!(
+                "strata_lsm_compaction_patch_bytes={}",
+                config.store_config().lsm_compaction_patch_bytes
+            );
+            println!(
                 "relocation_profile_reads={}",
                 config.relocation_profile_reads
             );
@@ -4242,6 +4263,10 @@ strata:
   --strata-gc-max-dead-ref-sources <count>
                                            segments the planner may pack into one dead-ref rewrite; default 1
   --strata-gc-io-bytes-per-sec <size>    collector I/O budget, reads and writes together; default 1GiB
+  --strata-lsm-compaction-patch-bytes <size>
+                                           index patches that fold a partition into its base (the full pass that
+                                           reports deletes to the collector) while a tenth of the base is smaller;
+                                           default 64MiB
   --strata-gc-workers <count>            GC workers started and admitted initially; default 1
   --strata-lsm-partitions <count>        hash partitions for the main and relocation LSMs; default 1
   --strata-memtable-max-age <time>       oldest an LSM memtable grows before it flushes; default 1s
@@ -4394,20 +4419,28 @@ mod tests {
         let defaults = parse(&[]).expect("defaults should parse").store_config();
         assert_eq!(defaults.gc_planner_config.max_dead_ref_sources, 1);
         assert_eq!(defaults.gc_io_bytes_per_sec, STRATA_GC_IO_BYTES_PER_SEC);
+        assert_eq!(
+            defaults.lsm_compaction_patch_bytes,
+            store::DEFAULT_LSM_COMPACTION_PATCH_BYTES
+        );
 
         let tuned = parse(&[
             "--strata-gc-max-dead-ref-sources",
             "4",
             "--strata-gc-io-bytes-per-sec",
             "2GiB",
+            "--strata-lsm-compaction-patch-bytes",
+            "32MiB",
         ])
         .expect("collector overrides should parse")
         .store_config();
         assert_eq!(tuned.gc_planner_config.max_dead_ref_sources, 4);
         assert_eq!(tuned.gc_io_bytes_per_sec, 2 << 30);
+        assert_eq!(tuned.lsm_compaction_patch_bytes, 32 << 20);
 
         assert!(parse(&["--strata-gc-max-dead-ref-sources", "0"]).is_err());
         assert!(parse(&["--strata-gc-io-bytes-per-sec", "0"]).is_err());
+        assert!(parse(&["--strata-lsm-compaction-patch-bytes", "0"]).is_err());
     }
 
     #[test]
