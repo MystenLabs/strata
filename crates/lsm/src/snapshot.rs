@@ -239,8 +239,8 @@ impl TableStore {
     /// already absent. The caller must ensure the table is no longer in the current manifest.
     ///
     /// Only the pin check and the unlink run under the use lock, so that a pin cannot slip in
-    /// between them. The directory sync, the block-cache purge and the close of the cached reader
-    /// (which is where the file system frees the file's blocks) run after the lock is released.
+    /// between them. The directory sync and the close of the cached reader (which is where the
+    /// file system frees the file's blocks) run after the lock is released.
     /// Every snapshot build and every snapshot drop takes the use lock, and a compaction removes
     /// tens of tables in a row, so holding it across a sync per table stalled publications, and
     /// through them reads, for seconds.
@@ -264,7 +264,12 @@ impl TableStore {
         if unlinked {
             sync_parent(&path)?;
         }
-        self.block_cache.remove_table(table.id);
+        // The table's cached blocks are left for the clock to evict. Table ids are never reused
+        // by a running engine, so they cannot be served for another table, and nothing references
+        // them again, so the hand evicts them on its first or second visit. Purging them here
+        // meant walking every cache entry under the cache mutex once per removed table; with one
+        // small block per key prefix that is hundreds of thousands of entries, and every point
+        // read queued behind it for tens of milliseconds.
         // Take the reader out under the cache lock and close it after the lock is released.
         let reader = self.readers().remove(&table.relative_path);
         drop(reader);
