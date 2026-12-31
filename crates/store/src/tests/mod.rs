@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod garbage_log;
+mod relocation_view;
 mod submitted_batch_lsns;
 mod writer_cursor;
 
@@ -784,6 +785,14 @@ async fn relocation_compaction_reclaims_dead_destinations_and_reopens_current_by
         .unwrap()
         .join()
         .unwrap();
+    store.store.relocation_compact_tx.take();
+    store
+        .store
+        .relocation_compact_handle
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
     // The production GC path writes these relocation records through WriteCoordinator. This test
     // drives compaction directly, so keep a store WAL open and mirror that one production step.
     // It is deliberately the *store* WAL; the relocation LSM has no private log.
@@ -931,13 +940,7 @@ async fn relocation_compaction_reclaims_dead_destinations_and_reopens_current_by
             .unwrap()
             .is_some()
     );
-    flush_relocation_lsm(
-        store.index(),
-        &store.relocations,
-        &store.relocation_cache,
-        &metrics,
-    )
-    .unwrap();
+    flush_relocation_lsm(store.index(), &store.relocations).unwrap();
     compact_relocation_lsm(
         store.index(),
         &store.relocations,
@@ -1036,13 +1039,7 @@ async fn relocation_compaction_reclaims_dead_destinations_and_reopens_current_by
             .unwrap()
             .is_some()
     );
-    flush_relocation_lsm(
-        store.index(),
-        &store.relocations,
-        &store.relocation_cache,
-        &metrics,
-    )
-    .unwrap();
+    flush_relocation_lsm(store.index(), &store.relocations).unwrap();
     assert_eq!(
         store.relocations.lsm().manifest().partitions[&0]
             .patches
@@ -3372,6 +3369,7 @@ async fn gc_prepare_plan_scans_real_segment_and_selects_live_records() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
 
@@ -3459,6 +3457,7 @@ async fn gc_copy_uses_planning_snapshot_overlay_across_concurrent_retirement() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     assert_eq!(prepared.plan.scenario, GcScenario::L0Compaction);
@@ -3531,6 +3530,7 @@ async fn gc_copy_splits_mixed_ingest_records_into_shard_retention_segments() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     assert_eq!(prepared.plan.scenario, GcScenario::L0Compaction);
@@ -3663,6 +3663,7 @@ async fn gc_publish_skips_copy_prepared_before_shard_drop() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     assert_eq!(prepared.plan.scenario, GcScenario::L0Compaction);
@@ -3722,6 +3723,7 @@ async fn gc_publish_empty_delete_plan_deletes_segment_file() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
 
@@ -3800,6 +3802,7 @@ async fn gc_publish_empty_delete_plan_batches_multiple_segment_files() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
 
@@ -4191,6 +4194,7 @@ async fn gc_publish_reclassify_plan_updates_segment_placement() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
 
@@ -4297,6 +4301,7 @@ async fn join_multiple_fully_evacuates_and_deletes_every_source() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     assert_eq!(prepared.plan.scenario, GcScenario::JoinMultiple);
@@ -4375,6 +4380,174 @@ async fn join_multiple_fully_evacuates_and_deletes_every_source() {
     assert_eq!(store.get(&keys[3]).unwrap(), Some(b"payload-d".to_vec()));
 }
 
+/// With `max_dead_ref_sources` above one the planner packs two half-dead spillover segments
+/// into one DeadRef plan. One copy and one publication evacuate both, both are then deleted,
+/// and every blob still reads back.
+#[tokio::test]
+async fn dead_ref_pack_evacuates_and_deletes_every_source_in_one_publication() {
+    let dir = tempdir().unwrap();
+    let mut cfg = config(dir.path(), "default");
+    cfg.segment_max_bytes = TEST_RECORD_LEN * 3 - 1;
+    cfg.gc_workers_enabled = false;
+    cfg.lsm_partition_count = 4;
+    let keys = ["blob-a", "blob-b", "blob-c", "blob-d", "blob-e"]
+        .map(|key| BlobKey::new(key.as_bytes().to_vec()).unwrap());
+    let store = try_open_standalone_store(cfg, StrataStoreMetrics::default()).unwrap();
+
+    for key in &keys {
+        store.set_blob_lifetime(key, 50).unwrap();
+    }
+    let mut last_put_lsn = 0;
+    for (key, payload) in keys.iter().zip([
+        b"payload-a".as_slice(),
+        b"payload-b".as_slice(),
+        b"payload-c".as_slice(),
+        b"payload-d".as_slice(),
+        b"payload-e".as_slice(),
+    ]) {
+        last_put_lsn = store.put(key, payload).unwrap();
+    }
+    store.sync().unwrap();
+    wait_for_segment_state(store.index(), FIRST_SEGMENT_ID, SegmentFileState::Sealed);
+    wait_for_segment_state(
+        store.index(),
+        FIRST_SEGMENT_ID + 1,
+        SegmentFileState::Sealed,
+    );
+    store.sync().unwrap();
+    wait_for_lsm_gc(&store, last_put_lsn);
+
+    let live_left = lsm_blob_ref(&store, &keys[1]);
+    let live_right = lsm_blob_ref(&store, &keys[3]);
+    assert_eq!(live_left.segment_id, FIRST_SEGMENT_ID);
+    assert_eq!(live_right.segment_id, FIRST_SEGMENT_ID + 1);
+
+    store.tombstone(&keys[0]).unwrap();
+    let last_tombstone_lsn = store.tombstone(&keys[2]).unwrap();
+    store.sync().unwrap();
+    wait_for_lsm_gc(&store, last_tombstone_lsn);
+    wait_for_lsm_gc(&store, last_tombstone_lsn);
+
+    // DeadRef leaves ingest segments to L0, so present both sources as spillover.
+    let source_ids = [live_left.segment_id, live_right.segment_id];
+    let source_paths = source_ids.map(|segment_id| {
+        let mut state = store
+            .index()
+            .get_segment_state(segment_id)
+            .unwrap()
+            .unwrap();
+        let path = segment_state_path(store.config(), &state);
+        state.placement_class = PlacementClass::Spillover;
+        (state, path)
+    });
+    let mut batch = store.index().batch();
+    for (state, _) in &source_paths {
+        store
+            .index()
+            .put_segment_state_batch(&mut batch, state)
+            .unwrap();
+    }
+    batch.write_with_sync(true).unwrap();
+
+    // Half of each source is garbage. Exact-epoch routing and joins are switched off, so the
+    // only copy strategy left is DeadRef with spillover routes.
+    let planner = GcPlanner::new(GcPlannerConfig {
+        max_copy_bytes_per_plan: TEST_RECORD_LEN * 4,
+        max_l0_copy_bytes_per_plan: TEST_RECORD_LEN * 4,
+        min_l0_rewrite_epoch_distance: 1,
+        min_l0_rewrite_useful_ratio_bps: 6_600,
+        min_reclaim_bytes: 1,
+        min_garbage_ratio_bps: 5_000,
+        min_exact_epoch_bucket_bytes: u64::MAX,
+        min_exact_epoch_distance: 1,
+        max_exact_epoch_extension_count: 1,
+        min_join_output_bytes: u64::MAX,
+        max_join_sources: 4,
+        max_dead_ref_sources: 4,
+    });
+    let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
+    assert_eq!(prepared.plan.scenario, GcScenario::DeadRef);
+    let GcAction::MoveLiveBytesFromSources { routes } = &prepared.plan.action else {
+        panic!("expected a packed dead-ref action");
+    };
+    assert_eq!(
+        routes
+            .iter()
+            .map(|route| route.source_segment_id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(source_ids)
+    );
+    assert_eq!(prepared.plan.copied_bytes, TEST_RECORD_LEN * 2);
+
+    let copied = store.copy_prepared_gc_plan(prepared).unwrap();
+    assert_eq!(copied.outputs.len(), 1);
+    assert_eq!(copied.copied_records.len(), 2);
+    let published = store.publish_prepared_gc_copy(copied).unwrap();
+    assert_eq!(published.output_segments.len(), 1);
+    assert_eq!(published.published_records.len(), 2);
+    for segment_id in source_ids {
+        assert_eq!(
+            store
+                .index()
+                .get_segment_state(segment_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            SegmentFileState::GcRelocating
+        );
+    }
+    // Both survivors read from the shared output before the sources are gone.
+    assert_eq!(store.get(&keys[1]).unwrap(), Some(b"payload-b".to_vec()));
+    assert_eq!(store.get(&keys[3]).unwrap(), Some(b"payload-d".to_vec()));
+
+    loop {
+        let swept = {
+            let _publish_guard = store.store.garbage_publish_lock.lock();
+            store
+                .index()
+                .sweep_garbage_log(
+                    garbage_log_dir(store.config()),
+                    store.config().namespace_dir(),
+                    GARBAGE_LOG_HEAD,
+                    GARBAGE_LOG_SWEEP_CURSOR,
+                )
+                .unwrap()
+        };
+        if !swept {
+            break;
+        }
+    }
+
+    let prepared_delete = store.prepare_gc_plan(&planner).unwrap().unwrap();
+    assert_eq!(prepared_delete.plan.scenario, GcScenario::EmptyDelete);
+    assert_eq!(
+        prepared_delete.plan.action,
+        GcAction::DeleteSegments {
+            segment_ids: source_ids.to_vec(),
+        }
+    );
+    let copied_delete = store.copy_prepared_gc_plan(prepared_delete).unwrap();
+    store.publish_prepared_gc_copy(copied_delete).unwrap();
+
+    for (state, path) in source_paths {
+        assert_eq!(
+            store
+                .index()
+                .get_segment_state(state.segment_id)
+                .unwrap()
+                .unwrap()
+                .state,
+            SegmentFileState::Deleted
+        );
+        assert!(!path.exists());
+    }
+    assert_eq!(store.get(&keys[0]).unwrap(), None);
+    assert_eq!(store.get(&keys[1]).unwrap(), Some(b"payload-b".to_vec()));
+    assert_eq!(store.get(&keys[2]).unwrap(), None);
+    assert_eq!(store.get(&keys[3]).unwrap(), Some(b"payload-d".to_vec()));
+    assert_eq!(store.get(&keys[4]).unwrap(), Some(b"payload-e".to_vec()));
+}
+
 #[tokio::test]
 async fn gc_publish_maps_surviving_copied_record_to_output_segment() {
     let dir = tempdir().unwrap();
@@ -4418,6 +4591,7 @@ async fn gc_publish_maps_surviving_copied_record_to_output_segment() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     assert_eq!(prepared.plan.scenario, GcScenario::L0Compaction);
@@ -4719,6 +4893,7 @@ async fn gc_publish_pre_commit_failure_removes_renamed_output_segment() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     let copied = store.copy_prepared_gc_plan(prepared).unwrap();
@@ -4821,6 +4996,7 @@ async fn gc_publish_tombstoned_pending_copy_retires_destination_after_forwarding
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     let copied = store.copy_prepared_gc_plan(prepared).unwrap();
@@ -4901,6 +5077,7 @@ async fn gc_publish_pending_epoch_change_expires_relocated_destination() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     let copied = store.copy_prepared_gc_plan(prepared).unwrap();
@@ -5018,6 +5195,7 @@ async fn gc_publish_forwards_lagging_lifetime_then_retires_destination() {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     let copied = store.copy_prepared_gc_plan(prepared).unwrap();
@@ -5107,6 +5285,14 @@ async fn relocation_patch_tier_merges_patches_without_rewriting_the_base() {
     store
         .store
         .lsm_compact_handle
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
+    store.store.relocation_compact_tx.take();
+    store
+        .store
+        .relocation_compact_handle
         .take()
         .unwrap()
         .join()
@@ -6189,6 +6375,7 @@ async fn gc_activates_with_unswept_garbage_case(expired: bool) {
         max_exact_epoch_extension_count: 1,
         min_join_output_bytes: 1,
         max_join_sources: 4,
+        max_dead_ref_sources: 1,
     });
     let prepared = store.prepare_gc_plan(&planner).unwrap().unwrap();
     let copied = store.copy_prepared_gc_plan(prepared).unwrap();

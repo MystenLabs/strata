@@ -24,6 +24,20 @@ use core_types::{BlobKey, RecordRef, StrataLsn};
 #[derive(Debug, Default)]
 pub(crate) struct RelocationActivations {
     state: Mutex<ActivationState>,
+    /// Runs once at the end of the next `record`, so a test can act inside a GC publication.
+    #[cfg(test)]
+    pub(crate) after_record: AfterRecord,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AfterRecord(pub(crate) Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for AfterRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AfterRecord")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -44,11 +58,26 @@ pub(crate) struct PassRegistration {
     watermark: StrataLsn,
 }
 
+impl PassRegistration {
+    /// The newest relocation this pass can read.
+    pub(crate) fn watermark(&self) -> StrataLsn {
+        self.watermark
+    }
+}
+
 impl RelocationActivations {
-    /// Registers a pass whose relocation view ends at `watermark` (the relocation LSM's last
-    /// sequence when the pass started). Activations above it are retained until the pass ends.
-    pub(crate) fn begin_pass(self: &Arc<Self>, watermark: StrataLsn) -> PassRegistration {
+    /// Registers a pass whose relocation view ends at the watermark `sample` returns: the newest
+    /// relocation it can read. Activations above it are retained until the pass ends.
+    ///
+    /// The sample is taken under this table's lock. GC makes an activation readable before it
+    /// records it, so the pass either reads it here or is registered by the time it is recorded.
+    /// Sampling first and registering after would let one fall in between and be lost.
+    pub(crate) fn begin_pass(
+        self: &Arc<Self>,
+        sample: impl FnOnce() -> StrataLsn,
+    ) -> PassRegistration {
         let mut state = self.lock();
+        let watermark = sample();
         *state.in_flight.entry(watermark).or_default() += 1;
         PassRegistration {
             activations: Arc::clone(self),
@@ -57,25 +86,30 @@ impl RelocationActivations {
     }
 
     /// Records the relocations one GC publish activated at `sequence`. Called under the
-    /// garbage-publication lock, after the activation batch is durable.
+    /// garbage-publication lock, after the activation is durable and readable.
     pub(crate) fn record(
         &self,
         sequence: StrataLsn,
         moved: impl IntoIterator<Item = (BlobKey, RecordRef, RecordRef)>,
     ) {
-        let mut state = self.lock();
-        if state.in_flight.is_empty() {
-            // No pass can name these copies by their old location: every later pass reads a
-            // relocation view that already contains them.
-            return;
+        {
+            let mut state = self.lock();
+            // With no pass in flight nobody can name these copies by their old location: every
+            // later pass reads a relocation view that already contains them.
+            if !state.in_flight.is_empty() {
+                for (key, from, to) in moved {
+                    state
+                        .by_sequence
+                        .entry(sequence)
+                        .or_default()
+                        .push((key.clone(), from));
+                    state.by_source.insert((key, from), (sequence, to));
+                }
+            }
         }
-        for (key, from, to) in moved {
-            state
-                .by_sequence
-                .entry(sequence)
-                .or_default()
-                .push((key.clone(), from));
-            state.by_source.insert((key, from), (sequence, to));
+        #[cfg(test)]
+        if let Some(hook) = self.after_record.0.lock().unwrap().take() {
+            hook();
         }
     }
 
@@ -165,7 +199,7 @@ mod tests {
     #[test]
     fn activations_after_the_pass_view_redirect_its_events() {
         let activations = Arc::new(RelocationActivations::default());
-        let pass = activations.begin_pass(80);
+        let pass = activations.begin_pass(|| 80);
         activations.record(87, [(key(), at(7, 100), at(42, 0))]);
         assert_eq!(activations.resolve(&key(), at(7, 100), 80), Some(at(42, 0)));
         // A pass that already saw sequence 87 healed the row itself.
@@ -178,7 +212,7 @@ mod tests {
     #[test]
     fn chains_resolve_to_the_final_copy() {
         let activations = Arc::new(RelocationActivations::default());
-        let _pass = activations.begin_pass(80);
+        let _pass = activations.begin_pass(|| 80);
         activations.record(87, [(key(), at(7, 100), at(42, 0))]);
         activations.record(95, [(key(), at(42, 0), at(99, 500))]);
         assert_eq!(
@@ -195,9 +229,9 @@ mod tests {
     #[test]
     fn entries_live_as_long_as_the_oldest_pass_that_predates_them() {
         let activations = Arc::new(RelocationActivations::default());
-        let old = activations.begin_pass(80);
+        let old = activations.begin_pass(|| 80);
         activations.record(87, [(key(), at(7, 100), at(42, 0))]);
-        let young = activations.begin_pass(90);
+        let young = activations.begin_pass(|| 90);
         activations.record(95, [(key(), at(8, 0), at(43, 0))]);
         drop(young);
         assert_eq!(activations.len(), 2, "the old pass may still name both");
@@ -206,5 +240,28 @@ mod tests {
         // Recorded with nothing in flight: nothing to redirect, nothing kept.
         activations.record(100, [(key(), at(9, 0), at(44, 0))]);
         assert_eq!(activations.len(), 0);
+    }
+
+    /// GC records a move while a pass is sampling its watermark. The record waits for the
+    /// registration, so the pass is told about the move it did not read.
+    #[test]
+    fn a_move_recorded_while_a_pass_registers_is_kept() {
+        let activations = Arc::new(RelocationActivations::default());
+        let (recording_tx, recording_rx) = std::sync::mpsc::channel();
+        let mut recorder = None;
+        let pass = activations.begin_pass(|| {
+            let activations = Arc::clone(&activations);
+            recorder = Some(std::thread::spawn(move || {
+                recording_tx.send(()).unwrap();
+                activations.record(87, [(key(), at(7, 100), at(42, 0))]);
+            }));
+            recording_rx.recv().unwrap();
+            80
+        });
+        recorder.unwrap().join().unwrap();
+        assert_eq!(
+            activations.resolve(&key(), at(7, 100), pass.watermark()),
+            Some(at(42, 0))
+        );
     }
 }

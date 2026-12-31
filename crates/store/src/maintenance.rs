@@ -1,8 +1,8 @@
 //! Background maintenance workers owned by the store: the garbage-log sweeper,
 //! the blob-LSM memtable flusher, the blob-LSM compactor, and the relocation-LSM
-//! flush/compaction helpers they share with the write path.
+//! compactor.
 //!
-//! Three loops run here, each on its own thread, each woken either by a nudge from the paths that
+//! Four loops run here, each on its own thread, each woken either by a nudge from the paths that
 //! create its work or by a short fallback timer so nothing waits on a lost nudge:
 //!
 //! The sweeper folds committed global garbage frames into per-segment overlay files, and as a side
@@ -14,7 +14,8 @@
 //! which the sweeper folds into that segment's overlay, which is what later tells the GC planner
 //! that segment S7 is mostly dead. Compaction also heals: a full pass rewrites blob rows that
 //! still point at relocated bytes (S7 refs) to their new home (S42), which is what eventually lets
-//! the relocation entries themselves be dropped.
+//! the relocation entries themselves be dropped. The relocation compactor merges the patches GC
+//! publishes, so a lookup reads few tables, and drops entries whose destination is gone.
 //!
 //! Every durable publication in this file follows one shape: build the artifact (SST, garbage
 //! frame) and sync it first; then merge the manifest edit into RocksDB in one synced batch; then
@@ -445,15 +446,18 @@ impl WalReclaimWorker {
 
 /// Merges blob-LSM patches down, emits the garbage events GC lives on, and heals stale refs.
 ///
-/// One thread, three jobs per wake: compact the blob LSM if pressure warrants, compact the
-/// relocation LSM if pressure warrants, and retry unlinking SSTs that were replaced earlier but
-/// were still pinned by readers at the time.
+/// One thread, two jobs per wake: compact the blob LSM if pressure warrants, and retry unlinking
+/// SSTs that were replaced earlier but were still pinned by readers at the time. The relocation
+/// LSM has its own thread, `RelocationCompactor`: a collector that moves a few payloads' worth of
+/// bytes writes more relocation entries than the blob LSM takes operations, and on one thread its
+/// compaction delayed the full passes that tell the collector what is garbage.
 pub(crate) struct LsmCompactor {
     pub(crate) index: StrataIndex,
     pub(crate) lsm: Weak<Lsm>,
     pub(crate) relocations: Weak<RelocationStore>,
-    pub(crate) relocation_cache: Weak<RelocationCache>,
-    pub(crate) durable_relocation_lsn: Arc<AtomicU64>,
+    /// Held shared from the moment a pass samples its relocation watermark until its relocation
+    /// scan is pinned; see `RelocationCompactor`.
+    pub(crate) relocation_view_lock: Arc<parking_lot::RwLock<()>>,
     pub(crate) garbage_log_dir: PathBuf,
     pub(crate) compaction_pause_lock: Arc<parking_lot::RwLock<()>>,
     pub(crate) relocation_activations: Arc<RelocationActivations>,
@@ -468,6 +472,19 @@ pub(crate) struct LsmCompactor {
     /// Per partition: the newest epoch transition the cold-base sweep has been credited for, and
     /// how many base re-reads remain from that credit.
     pub(crate) sweep_credits: HashMap<u32, (StrataLsn, usize)>,
+    /// Lets a test act at a chosen point of a pass's start.
+    #[cfg(test)]
+    pub(crate) view_hook: Option<Box<dyn FnMut(RelocationViewStep) + Send>>,
+}
+
+/// The two ends of the interval in which a pass fixes its relocation view.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelocationViewStep {
+    /// The watermark is sampled and the pass is registered; the scan is not pinned yet.
+    Sampled,
+    /// The relocation scan is pinned.
+    Pinned,
 }
 
 impl LsmCompactor {
@@ -500,12 +517,6 @@ impl LsmCompactor {
                 lsm.halt(reason);
                 return;
             }
-            if let Err(error) = self.compact_relocations_if_needed() {
-                let reason = format!("relocation LSM compaction failed: {error}");
-                self.store_halt.halt(reason.clone());
-                lsm.halt(reason);
-                return;
-            }
             self.cleanup_obsolete(&lsm);
             if force {
                 // Schedule from completion rather than replaying missed ticks. A full compaction
@@ -516,66 +527,13 @@ impl LsmCompactor {
         }
     }
 
-    /// Compacts the relocation LSM when a partition is under patch pressure.
-    ///
-    /// Every GC publish adds one patch SST to the relocation manifest, so a busy GC period grows
-    /// a long patch chain that every relocation lookup must walk. Count pressure merges a size
-    /// tier of patches among themselves; only once the patch tier is a set fraction of the base
-    /// does a full pass fold it into new base tables (see `relocation_compaction_shape`). GC
-    /// activation edits the same manifest concurrently; both publish whole manifests under the
-    /// index's manifest lock, where the edit's live-file validation runs, so neither needs to
-    /// exclude the other.
-    ///
-    /// The sample-then-advance dance around `durable_relocation_lsn` is the same trick the
-    /// sweeper's drain uses, for the same reason: compact_relocation_lsm publishes its manifest
-    /// with a synced batch, and that sync hardens every relocation activation written before the
-    /// sample. See GarbageLogSweeper::drain for the full argument.
-    fn compact_relocations_if_needed(&self) -> Result<()> {
-        let Some(relocations) = self.relocations.upgrade() else {
-            return Ok(());
-        };
-        let Some(relocation_cache) = self.relocation_cache.upgrade() else {
-            return Ok(());
-        };
-        let manifest = relocations.lsm().manifest();
-        let pressured = manifest
-            .partitions
-            .iter()
-            .filter_map(|(&partition, tables)| {
-                relocation_compaction_shape(&tables.patches, &tables.base)
-                    .map(|shape| (partition, shape))
-            })
-            .collect::<Vec<_>>();
-        if pressured.is_empty() {
-            return Ok(());
-        }
-
-        let relocation_lsn = relocations.lsm().last_lsn()?.unwrap_or_default();
-        let mut compacted = false;
-        for (partition, shape) in pressured {
-            compacted |= compact_relocation_lsm_partition(
-                &self.index,
-                &relocations,
-                &relocation_cache,
-                &self.metrics,
-                partition,
-                shape,
-            )?;
-        }
-        if compacted {
-            self.durable_relocation_lsn
-                .fetch_max(relocation_lsn, std::sync::atomic::Ordering::Release);
-        }
-        Ok(())
-    }
-
     /// One blob-LSM compaction pass, from admission to installed manifest, in code order.
     ///
     /// Admission and thresholds. A pass excludes nothing: GC keeps reconciling and activating
-    /// relocations while it runs. What the pass does first is note the relocation LSM's last
-    /// sequence, its *watermark*, and register itself with the relocation activation table, so
-    /// that every activation newer than the watermark is kept until the pass has published (see
-    /// the redirect step below). Then `blob_compaction_shape` decides from
+    /// relocations while it runs. What the pass does first is register itself with the relocation
+    /// activation table at the newest relocation it can read, its *watermark*, so that every
+    /// activation newer than the watermark is kept until the pass has published (see the redirect
+    /// step below). Then `blob_compaction_shape` decides from
     /// pressure alone: the patch tier goes into the base only once it reaches a fixed fraction of
     /// the base (or the configured floor while the base is small), and otherwise a run of
     /// comparably sized consecutive patches is merged among itself. With random keys every patch
@@ -633,21 +591,38 @@ impl LsmCompactor {
         Ok(())
     }
 
-    fn compact_partition(&mut self, lsm: &Lsm, partition: u32, force: bool) -> Result<()> {
+    pub(crate) fn compact_partition(
+        &mut self,
+        lsm: &Lsm,
+        partition: u32,
+        force: bool,
+    ) -> Result<()> {
         let pause_lock = Arc::clone(&self.compaction_pause_lock);
         let _pause_guard = pause_lock.read();
         // The relocation view this pass heals against ends here. Whatever GC activates from now
         // until the frame below is published is invisible to the merge and is redirected at
         // publication instead; the registration keeps those activations available until then.
-        let relocation_watermark = self
-            .relocations
-            .upgrade()
-            .map(|relocations| relocations.lsm().last_lsn())
-            .transpose()?
-            .flatten()
-            .unwrap_or_default();
+        // Shared with the relocation compactor's manifest publication, and held until this pass
+        // has pinned its relocation scan (or decided it needs none). The scan hides rows newer
+        // than the watermark. A relocation merge published in between could fold a row the pass
+        // must see (S7 -> S42 at 5) into a newer one it must not (S7 -> S50 at 9, above the
+        // watermark): the scan would then show no relocation for the key at all, the pass would
+        // aim its garbage event at S7, and the activation table (which knows S42 -> S50, not
+        // S7 -> S42) could not redirect it, leaving the copy in S50 counted live forever.
+        let view_lock = Arc::clone(&self.relocation_view_lock);
+        let relocation_view_guard = view_lock.read();
         let activations = Arc::clone(&self.relocation_activations);
-        let _pass_registration = activations.begin_pass(relocation_watermark);
+        let pass_registration = activations.begin_pass(|| {
+            self.relocations
+                .upgrade()
+                .and_then(|relocations| relocations.lsm().last_visible_lsn())
+                .unwrap_or_default()
+        });
+        let relocation_watermark = pass_registration.watermark();
+        #[cfg(test)]
+        if let Some(hook) = &mut self.view_hook {
+            hook(RelocationViewStep::Sampled);
+        }
         let manifest = lsm.manifest();
         let published_lsn = self.index.get_committed_lsn()?;
         let mut compaction_manifest = (*manifest).clone();
@@ -777,8 +752,8 @@ impl LsmCompactor {
             epoch_changes,
             ..BlobCompactionSnapshot::default()
         };
-        // A tier merge heals nothing: its rows are younger than anything GC relocates, and with
-        // hashed keys the scan would walk the partition's whole relocation range on every merge.
+        // A tier merge heals nothing, and with hashed keys the scan would walk the partition's
+        // whole relocation range on every merge. It looks up the few records it retires instead.
         // Full passes and sweeps, which rewrite old rows, carry the scan.
         let relocation_max_lsn = if tier { 0 } else { relocation_watermark };
         let relocation_scan = match relocation_max_lsn {
@@ -791,13 +766,20 @@ impl LsmCompactor {
                 .transpose()?,
             _ => None,
         };
+        // The scan holds its own snapshot of the relocation tables from here on.
+        drop(relocation_view_guard);
+        #[cfg(test)]
+        if let Some(hook) = &mut self.view_hook {
+            hook(RelocationViewStep::Pinned);
+        }
         let mut garbage = GarbageSpool::new(
             self.garbage_log_dir
                 .parent()
                 .expect("garbage log has a namespace directory"),
         )?;
         let (edit, healed_references) = if tier {
-            let merge = BlobMergeWithRelocations::new(relocation_scan, epoch_snapshot);
+            let merge =
+                BlobMergeWithRelocations::for_tier(self.relocations.upgrade(), epoch_snapshot);
             // One output per tier merge whatever its size, so tiers keep growing geometrically
             // instead of splitting into equal files that would be merged again and again.
             let edit = write_patch_compaction_streaming(
@@ -1013,19 +995,17 @@ fn read_lsm_manifest(
         })
 }
 
-/// Flushes the relocation LSM's memtable rows into a patch SST, then compacts if pressure built.
+/// Flushes the relocation LSM's memtable rows into a patch SST.
 ///
 /// The steady-state relocation path never writes memtables — GC publishes immutable L0 tables
 /// directly. Memtable rows exist only from legacy shared-WAL recovery, which replays old-format
 /// relocation entries as ordinary LSM writes at open. This flushes whatever is frozen, advances
 /// the relocation materialized frontier through the LSM's own last sequence (each edit published
-/// synced via publish_relocation_lsm_edit), and finally runs a compaction if the patch chain
-/// crossed the shared thresholds.
+/// synced via publish_relocation_lsm_edit). Compaction of the resulting patches is left to the
+/// `RelocationCompactor` thread, which is the only place relocation tables are merged.
 pub(crate) fn flush_relocation_lsm(
     index: &StrataIndex,
     relocations: &RelocationStore,
-    relocation_cache: &RelocationCache,
-    metrics: &StrataStoreMetrics,
 ) -> Result<()> {
     let publish_through = relocations.lsm().last_lsn()?.unwrap_or_default();
     loop {
@@ -1050,25 +1030,6 @@ pub(crate) fn flush_relocation_lsm(
             publish_relocation_lsm_edit(index, edit)
         })?;
 
-    let manifest = relocations.lsm().manifest();
-    let pressured = manifest
-        .partitions
-        .iter()
-        .filter_map(|(&partition, tables)| {
-            relocation_compaction_shape(&tables.patches, &tables.base)
-                .map(|shape| (partition, shape))
-        })
-        .collect::<Vec<_>>();
-    for (partition, shape) in pressured {
-        compact_relocation_lsm_partition(
-            index,
-            relocations,
-            relocation_cache,
-            metrics,
-            partition,
-            shape,
-        )?;
-    }
     Ok(())
 }
 
@@ -1448,6 +1409,155 @@ mod blob_compaction_tests {
     }
 }
 
+/// Compacts the relocation LSM on its own thread.
+///
+/// Every GC publish adds one patch SST to the relocation manifest, so a busy GC period grows a
+/// long patch chain that every relocation lookup must walk. Count pressure merges a size tier of
+/// patches among themselves; only once the patch tier is a set fraction of the base does a full
+/// pass fold it into new base tables (see `relocation_compaction_shape`).
+///
+/// What it runs beside, and why that is sound:
+/// - GC activation edits the same manifest. Both publish whole manifests under the index's
+///   manifest lock, where the edit's live-file validation runs, so neither excludes the other.
+/// - Readers look relocations up through pinned snapshots; a replaced table is unlinked only
+///   once no snapshot holds it (`obsolete` keeps the rest for the next wake).
+/// - Blob-LSM passes read a relocation view bounded by a watermark. `relocation_view_lock` keeps
+///   a merge from being published between a pass sampling that watermark and pinning its scan;
+///   after that the pass reads its own snapshot and merges here cannot change what it sees.
+/// - Tests pause compaction through `compaction_pause_lock`; this thread honours it too.
+pub(crate) struct RelocationCompactor {
+    pub(crate) index: StrataIndex,
+    pub(crate) lsm: Weak<Lsm>,
+    pub(crate) relocations: Weak<RelocationStore>,
+    pub(crate) relocation_cache: Weak<RelocationCache>,
+    pub(crate) durable_relocation_lsn: Arc<AtomicU64>,
+    pub(crate) relocation_view_lock: Arc<parking_lot::RwLock<()>>,
+    pub(crate) compaction_pause_lock: Arc<parking_lot::RwLock<()>>,
+    /// Never sent on: the store drops its sender to stop the thread.
+    pub(crate) stop_rx: mpsc::Receiver<()>,
+    pub(crate) store_halt: StoreHalt,
+    pub(crate) metrics: StrataStoreMetrics,
+    pub(crate) obsolete: Vec<TableMeta>,
+}
+
+impl RelocationCompactor {
+    /// Polls for pressure rather than waiting for a nudge: the check reads one in-memory
+    /// manifest, and GC publishes several times a second when it matters. Any failure halts the
+    /// store and the LSM, as blob compaction does, because this publishes manifests.
+    pub(crate) fn run(mut self) {
+        loop {
+            match self
+                .stop_rx
+                .recv_timeout(RELOCATION_COMPACTION_POLL_INTERVAL)
+            {
+                Err(mpsc::RecvTimeoutError::Timeout) | Ok(()) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            // Keep going while there is pressure; a busy collector refills the patch tier
+            // faster than the poll interval.
+            loop {
+                match self.compact_if_needed() {
+                    Ok(true) => {
+                        if matches!(
+                            self.stop_rx.try_recv(),
+                            Err(mpsc::TryRecvError::Disconnected)
+                        ) {
+                            return;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(error) => {
+                        let reason = format!("relocation LSM compaction failed: {error}");
+                        self.store_halt.halt(reason.clone());
+                        if let Some(lsm) = self.lsm.upgrade() {
+                            lsm.halt(reason);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// One pass over every pressured partition. Returns whether anything was compacted.
+    ///
+    /// The sample-then-advance dance around `durable_relocation_lsn` is the same trick the
+    /// sweeper's drain uses, for the same reason: the pass publishes its manifest with a synced
+    /// batch, and that sync hardens every relocation activation written before the sample. See
+    /// GarbageLogSweeper::drain for the full argument.
+    fn compact_if_needed(&mut self) -> Result<bool> {
+        let Some(relocations) = self.relocations.upgrade() else {
+            return Ok(false);
+        };
+        let Some(relocation_cache) = self.relocation_cache.upgrade() else {
+            return Ok(false);
+        };
+        let pause_lock = Arc::clone(&self.compaction_pause_lock);
+        let _pause_guard = pause_lock.read();
+        self.cleanup_obsolete(&relocations);
+        let manifest = relocations.lsm().manifest();
+        let pressured = manifest
+            .partitions
+            .iter()
+            .filter_map(|(&partition, tables)| {
+                relocation_compaction_shape(&tables.patches, &tables.base)
+                    .map(|shape| (partition, shape))
+            })
+            .collect::<Vec<_>>();
+        if pressured.is_empty() {
+            return Ok(false);
+        }
+
+        let relocation_lsn = relocations.lsm().last_lsn()?.unwrap_or_default();
+        let mut compacted = false;
+        for (partition, shape) in pressured {
+            compacted |= compact_relocation_lsm_partition(
+                &self.index,
+                &relocations,
+                &relocation_cache,
+                &self.metrics,
+                partition,
+                shape,
+                &self.relocation_view_lock,
+                &mut self.obsolete,
+            )?;
+        }
+        if compacted {
+            self.durable_relocation_lsn
+                .fetch_max(relocation_lsn, std::sync::atomic::Ordering::Release);
+        }
+        Ok(compacted)
+    }
+
+    /// Retries unlinking replaced relocation tables that a snapshot still pinned. An unlink error
+    /// keeps the remainder and logs instead of halting: no manifest references the files, so
+    /// retrying later costs only disk space.
+    fn cleanup_obsolete(&mut self, relocations: &RelocationStore) {
+        let tables = relocations.lsm().table_store();
+        let mut pending = std::mem::take(&mut self.obsolete);
+        let mut retained = Vec::new();
+        while let Some(table) = pending.pop() {
+            match tables.remove_if_unpinned(&table) {
+                Ok(true) => {}
+                Ok(false) => retained.push(table),
+                Err(error) => {
+                    eprintln!(
+                        "background Strata obsolete relocation-SST cleanup failed for {}: {error:?}",
+                        table.relative_path
+                    );
+                    retained.push(table);
+                    retained.extend(pending);
+                    break;
+                }
+            }
+        }
+        self.obsolete = retained;
+    }
+}
+
+/// How often the relocation compactor looks for pressure when it has found none.
+const RELOCATION_COMPACTION_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 /// The patch tier is folded into the base only once it reaches this fraction of the base, so the
 /// bytes rewritten into base tables stay a constant multiple of the bytes GC publishes instead of
 /// a whole-base rewrite every few publishes.
@@ -1520,10 +1630,9 @@ fn select_relocation_patch_tier(patches: &[TableMeta]) -> Vec<TableMeta> {
 /// debug_assert) — destinations were accounted for by segment deletion, not by this fold.
 ///
 /// Publication follows the standard shape: SSTs are durable from write_compaction, the manifest
-/// edit commits in one synced batch, the merged manifest installs in memory. Unlike blob
-/// compaction, the replaced inputs are unlinked immediately (still respecting reader pins) —
-/// there is no deferred-obsolete list on this path. Returns whether a compaction actually ran,
-/// which the caller uses to decide whether to advance `durable_relocation_lsn`.
+/// edit commits in one synced batch, the merged manifest installs in memory. Replaced inputs that
+/// a reader still pins are left on disk here; `RelocationCompactor` keeps a list and retries them.
+/// Returns whether a compaction actually ran.
 #[cfg(test)]
 pub(crate) fn compact_relocation_lsm(
     index: &StrataIndex,
@@ -1559,6 +1668,8 @@ pub(crate) fn compact_relocation_lsm_with_shape(
             metrics,
             partition,
             shape,
+            &parking_lot::RwLock::new(()),
+            &mut Vec::new(),
         )?;
     }
     Ok(compacted)
@@ -1582,17 +1693,20 @@ pub(crate) fn compact_relocation_lsm_with_shape(
 /// segment deletion, not by this fold.
 ///
 /// Publication follows the standard shape: SSTs are durable from the writer, the manifest edit
-/// commits in one synced batch, the merged manifest installs in memory. Unlike blob compaction,
-/// the replaced inputs are unlinked immediately (still respecting reader pins) — there is no
-/// deferred-obsolete list on this path. Returns whether a compaction actually ran, which the
-/// caller uses to decide whether to advance `durable_relocation_lsn`.
-fn compact_relocation_lsm_partition(
+/// commits in one synced batch, the merged manifest installs in memory. Replaced inputs are
+/// unlinked at once unless a snapshot still pins them; those go to `still_pinned` for the caller
+/// to retry. Returns whether a compaction actually ran, which the caller uses to decide whether
+/// to advance `durable_relocation_lsn`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compact_relocation_lsm_partition(
     index: &StrataIndex,
     relocations: &RelocationStore,
     relocation_cache: &RelocationCache,
     metrics: &StrataStoreMetrics,
     partition: u32,
     shape: RelocationCompactionShape,
+    view_lock: &parking_lot::RwLock<()>,
+    still_pinned: &mut Vec<TableMeta>,
 ) -> Result<bool> {
     let manifest = relocations.lsm().manifest();
     let partition_manifest = &manifest.partitions[&partition];
@@ -1656,6 +1770,11 @@ fn compact_relocation_lsm_partition(
         .chain(&edit.add_patches)
         .fold(0u64, |bytes, table| bytes.saturating_add(table.file_len));
 
+    // Exclusive against blob passes that are between sampling their relocation watermark and
+    // pinning their scan (see `LsmCompactor::compact_partition`): the merged tables become
+    // visible either before a pass samples or after its scan is pinned, never in between. Only
+    // the publication is covered, not the merge above.
+    let view_guard = view_lock.write();
     let guard = index.lock_lsm_manifests();
     let mut batch = index.batch();
     index.merge_lsm_manifest_batch(&mut batch, RELOCATION_LSM_MANIFEST, &edit, &guard)?;
@@ -1664,6 +1783,7 @@ fn compact_relocation_lsm_partition(
     relocations
         .lsm()
         .reload_manifest(|| read_relocation_lsm_manifest(index))?;
+    drop(view_guard);
     let (examined, dropped) = merge.counts();
     let dropped_entries = merge.dropped_entries();
     debug_assert_eq!(dropped, dropped_entries.len() as u64);
@@ -1678,7 +1798,10 @@ fn compact_relocation_lsm_partition(
     metrics.record_relocation_compaction_pass(shape.metric_label(), input_bytes);
     drop(inputs);
     for table in obsolete {
-        tables.remove_if_unpinned(&table)?;
+        // A reader or an in-flight blob pass may still hold the snapshot that contains it.
+        if !tables.remove_if_unpinned(&table)? {
+            still_pinned.push(table);
+        }
     }
     Ok(true)
 }

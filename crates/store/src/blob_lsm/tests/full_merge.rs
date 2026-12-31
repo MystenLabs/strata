@@ -1,8 +1,14 @@
 //! Full-merge state-machine semantics: overwrites, tombstones, and read visibility.
 
-use core_types::{BlobLifecycle, GarbageEvent};
+use std::{num::NonZeroU32, sync::Arc};
 
-use crate::blob_lsm::BlobMutation;
+use core_types::{BlobKey, BlobLifecycle, GarbageEvent};
+use lsm::{Lsm, LsmOptions, Manifest, MergeOperator};
+
+use crate::{
+    blob_lsm::{BlobCompactionSnapshot, BlobMergeWithRelocations, BlobMutation},
+    relocation::{RelocationEntry, RelocationStore},
+};
 
 use super::{inline_patch, merge, put_patch, record, shard};
 
@@ -169,4 +175,67 @@ fn deferred_lifetime_keeps_only_versions_written_after_old_expiry() {
     let (version, lifetime) = state.resolve(new_shard, 10).unwrap();
     assert_eq!(version.record_ref, new);
     assert_eq!(lifetime.unwrap().logical_end_epoch, 20);
+}
+
+/// GC moved a record whose delete it had not heard of, after the last memtable flush. The pass
+/// that folds the put and the delete is the last to know the record, so it must retire the copy.
+#[test]
+fn merge_retires_a_dead_copy_that_was_moved_after_the_last_flush() {
+    const FLUSHED_THROUGH: u64 = 5;
+    const MOVED_AT: u64 = 8;
+
+    let dir = tempfile::tempdir().unwrap();
+    let shard = shard(1, 1);
+    let source = record(2, 20);
+    let destination = record(9, 90);
+    let relocation = RelocationEntry {
+        key: BlobKey::new(b"blob".to_vec()).unwrap(),
+        shard,
+        payload_lsn: 2,
+        publish_lsn: MOVED_AT,
+        to: destination,
+    };
+    let manifest = Manifest::empty("relocation-base-v1", "relocation-patch-v1", NonZeroU32::MIN);
+    let lsm = Lsm::from_parts(
+        dir.path().join("tables"),
+        Arc::new(manifest),
+        vec![(MOVED_AT, RelocationStore::lsm_mutation(1, &relocation))],
+        Some(MOVED_AT),
+        LsmOptions::default(),
+    )
+    .unwrap();
+    let relocations = RelocationStore::new(Arc::new(lsm));
+    let operator = BlobMergeWithRelocations::new(
+        Some(relocations.scan(0, b"blob", b"blob", MOVED_AT).unwrap()),
+        BlobCompactionSnapshot {
+            materialized_through_lsn: FLUSHED_THROUGH,
+            ..BlobCompactionSnapshot::default()
+        },
+    );
+    let put = put_patch(shard, 5, source);
+    let delete = inline_patch(BlobMutation::Tombstone { shard });
+
+    let mut retired = Vec::new();
+    let merged = operator
+        .merge(
+            b"blob",
+            None,
+            &[(2, put.as_slice()), (4, delete.as_slice())],
+            &mut |garbage| {
+                retired.push(garbage.event);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    assert_eq!(merged, None);
+    assert_eq!(
+        retired,
+        [
+            GarbageEvent::Retired { record: source },
+            GarbageEvent::Retired {
+                record: destination
+            },
+        ]
+    );
 }

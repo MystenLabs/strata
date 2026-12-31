@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -13,8 +13,8 @@ use super::garbage::{emit_lifetime_change, terminal_garbage_record};
 use super::reduce::reduce_patch_mutations;
 use super::snapshot::BlobCompactionSnapshot;
 use super::state::effective_lifecycle;
-use crate::relocation::{RelocationEntry, RelocationScan};
-use core_types::GarbageEvent;
+use crate::relocation::{RelocationEntry, RelocationScan, RelocationStore};
+use core_types::{BlobKey, GarbageEvent};
 use lsm::{
     GarbageRecord, MergeOperator, Result, StoredValue, StrataLsn, decode_value, encode_inline_value,
 };
@@ -76,6 +76,8 @@ fn partial_merge_blob(
 
 pub(crate) struct BlobMergeWithRelocations {
     relocations: Option<Mutex<RelocationScan>>,
+    /// Where a tier merge, which carries no scan, finds the current copy of a record it retires.
+    moved_copies: Option<Arc<RelocationStore>>,
     snapshot: BlobCompactionSnapshot,
     healed_references: AtomicU64,
 }
@@ -89,8 +91,22 @@ impl BlobMergeWithRelocations {
             relocations: relocations
                 .filter(|relocations| relocations.current().is_some())
                 .map(Mutex::new),
+            moved_copies: None,
             snapshot,
             healed_references: AtomicU64::new(0),
+        }
+    }
+
+    /// The operator of a tier merge. It heals nothing, so it needs a relocation only for a record
+    /// it retires. One point lookup for each of those is far cheaper than scanning every
+    /// relocation in the partition's key range.
+    pub(crate) fn for_tier(
+        moved_copies: Option<Arc<RelocationStore>>,
+        snapshot: BlobCompactionSnapshot,
+    ) -> Self {
+        Self {
+            moved_copies,
+            ..Self::new(None, snapshot)
         }
     }
 
@@ -124,6 +140,69 @@ impl BlobMergeWithRelocations {
                 .map_err(|error| invalid(format!("relocation scan failed: {error}")))?;
         }
         Ok(entries)
+    }
+
+    /// Relocations of the payloads that folding `patches` retires.
+    ///
+    /// A lookup may see a move newer than the pass's relocation view. That is fine: the pass
+    /// redirects its events along any later move when it publishes, starting from this copy.
+    fn relocations_of_retired(
+        &self,
+        moved_copies: &RelocationStore,
+        key: &[u8],
+        patches: &[(StrataLsn, &[u8])],
+    ) -> Result<Vec<RelocationEntry>> {
+        let mutations = decode_patches(patches)?;
+        // Only a write or a delete after the put retires it. Most keys have neither.
+        let writes = mutations
+            .iter()
+            .filter(|write| !matches!(write.mutation, BlobMutation::SetLifetime { .. }))
+            .count();
+        if writes < 2 {
+            return Ok(Vec::new());
+        }
+        let mut retired = Vec::new();
+        reduce_patch_mutations(
+            key,
+            mutations.clone(),
+            Some(&self.snapshot),
+            &[],
+            &mut |garbage| {
+                if let GarbageEvent::Retired { record } = garbage.event {
+                    retired.push(record);
+                }
+                Ok(())
+            },
+        )?;
+        let mut relocations = Vec::new();
+        if retired.is_empty() {
+            return Ok(relocations);
+        }
+        let key = BlobKey::new(key.to_vec()).map_err(|error| invalid(error.to_string()))?;
+        for BlobMutationWithLSN { lsn, mutation } in mutations {
+            let BlobMutation::Put {
+                shard, record_ref, ..
+            } = mutation
+            else {
+                continue;
+            };
+            if !retired.contains(&record_ref) {
+                continue;
+            }
+            let moved = moved_copies
+                .lookup(&key, shard, lsn)
+                .map_err(|error| invalid(format!("relocation lookup failed: {error}")))?;
+            if let Some(moved) = moved {
+                relocations.push(RelocationEntry {
+                    key: key.clone(),
+                    shard,
+                    payload_lsn: lsn,
+                    publish_lsn: moved.publish_lsn,
+                    to: moved.to,
+                });
+            }
+        }
+        Ok(relocations)
     }
 }
 
@@ -213,15 +292,16 @@ impl MergeOperator for BlobMergeWithRelocations {
                         )?;
                     }
                 }
-            } else if relocation.publish_lsn <= self.snapshot.materialized_through_lsn
-                && input_record_refs
-                    .get(&(relocation.shard, relocation.payload_lsn))
-                    .is_some_and(|record_ref| *record_ref != relocation.to)
+            } else if input_record_refs
+                .get(&(relocation.shard, relocation.payload_lsn))
+                .is_some_and(|record_ref| *record_ref != relocation.to)
                 && !expired_by_clock
             {
                 // GC may conservatively publish a copy whose tombstone, overwrite, or expiry had
-                // not reached the garbage log yet. Once a complete blob compaction proves that the
-                // payload identity is absent, retire the physical destination created by GC.
+                // not reached the garbage log yet. The payload entered this merge and did not
+                // survive it, so it is dead: retire the physical destination created by GC. When
+                // GC moved it does not matter, not even if that was after the last flush. No
+                // later pass will see this payload again.
                 emit(terminal_garbage_record(
                     key,
                     relocation.publish_lsn,
@@ -247,7 +327,10 @@ impl MergeOperator for BlobMergeWithRelocations {
         patches: &[(StrataLsn, &[u8])],
         emit: &mut dyn FnMut(GarbageRecord) -> Result<()>,
     ) -> Result<Option<Vec<u8>>> {
-        let relocations = self.relocations_for_key(key)?;
+        let relocations = match &self.moved_copies {
+            Some(moved_copies) => self.relocations_of_retired(moved_copies, key, patches)?,
+            None => self.relocations_for_key(key)?,
+        };
         partial_merge_blob(key, patches, Some(&self.snapshot), &relocations, emit)
     }
 }

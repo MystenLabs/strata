@@ -303,6 +303,8 @@ pub struct StrataStore {
     wal_reclaim_tx: Option<mpsc::SyncSender<()>>,
     lsm_flush_handle: Option<JoinHandle<()>>,
     lsm_compact_handle: Option<JoinHandle<()>>,
+    relocation_compact_tx: Option<mpsc::Sender<()>>,
+    relocation_compact_handle: Option<JoinHandle<()>>,
     wal_reclaim_handle: Option<JoinHandle<()>>,
     lsm_sync_handles: Vec<JoinHandle<()>>,
     garbage_sweep_tx: Option<mpsc::Sender<()>>,

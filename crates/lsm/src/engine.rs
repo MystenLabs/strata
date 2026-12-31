@@ -483,6 +483,15 @@ impl Lsm {
         Ok(lock(&self.writes).last_lsn)
     }
 
+    /// The newest LSN a read can see now.
+    ///
+    /// It moves together with the tables and memtables it describes, so a view opened after this
+    /// call holds every row at or below it. [`Self::last_lsn`] does not promise that: installing a
+    /// manifest advances the write sequence first.
+    pub fn last_visible_lsn(&self) -> Option<StrataLsn> {
+        lock(&self.memory).last_visible_lsn
+    }
+
     /// Installs the operand classifier every later flush stamps into its patch's
     /// [`TableMeta::global_operand_floor`]. Must be called once, before the first flush.
     pub fn set_global_operand_floor(&self, classify: OperandFloorFn) -> Result<()> {

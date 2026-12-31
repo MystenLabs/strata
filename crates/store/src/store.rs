@@ -311,12 +311,7 @@ impl StrataStore {
         if !rolled {
             return Ok(false);
         }
-        flush_relocation_lsm(
-            &self.index,
-            &self.relocations,
-            &self.relocation_cache,
-            &self.metrics,
-        )?;
+        flush_relocation_lsm(&self.index, &self.relocations)?;
         self.durable_relocation_lsn.fetch_max(
             self.relocations.lsm().last_lsn()?.unwrap_or_default(),
             std::sync::atomic::Ordering::Release,
@@ -466,6 +461,10 @@ impl Drop for StrataStore {
         self.lsm_compact_tx.take();
         if let Some(lsm_compact_handle) = self.lsm_compact_handle.take() {
             let _ = lsm_compact_handle.join();
+        }
+        self.relocation_compact_tx.take();
+        if let Some(relocation_compact_handle) = self.relocation_compact_handle.take() {
+            let _ = relocation_compact_handle.join();
         }
         for sync_handle in self.lsm_sync_handles.drain(..) {
             let _ = sync_handle.join();
