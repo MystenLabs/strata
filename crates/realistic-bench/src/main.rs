@@ -4212,7 +4212,7 @@ fn parse_duration(value: &str) -> Result<Duration, String> {
 }
 
 fn usage() -> &'static str {
-    "usage: cargo run --release -p realistic-bench -- [options]
+    "usage: cargo run --release --locked --manifest-path crates/realistic-bench/Cargo.toml -- [options]
 
 required:
   --engine <strata|blobdb>
@@ -4222,6 +4222,7 @@ workload:
   --duration <duration>                  write/read/delete phase; default 30m
   --lifetime-mode <retention|epoch>      default retention
   --retention <duration>                 retention-mode age before tombstone; default 5m
+  --retention-jitter-percent <0..100>    uniform variation above and below retention; default 0
   --epoch-duration <duration>            epoch-mode cadence; default 5m
   --future-epochs <count>                epoch-mode uniform future lifetime window; default 52
   --min-future-epoch-offset <count>      lower bound for the future lifetime window; default 1

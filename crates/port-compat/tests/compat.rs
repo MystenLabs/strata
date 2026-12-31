@@ -2,8 +2,7 @@
 //!
 //! This crate is outside the repository's main workspace on purpose. Everything here depends on
 //! `typed-store`, which lives inside the MystenLabs/walrus repository; keeping it out of the main
-//! workspace means building or testing Strata never fetches walrus, while these checks still run in
-//! CI as their own step.
+//! workspace lets the engine build without fetching Walrus. Run these checks separately.
 //!
 //! Two things are verified:
 //!
@@ -18,14 +17,11 @@
 //! covered by `crates/index/tests/value_wire_format.rs` instead.
 
 use core_types::{SegmentId, StrataLsn};
-use index::port::{
-    IndexDb, IndexSnapshot, IndexWriteBatch, RocksBackend, RowCursor, codec::encode_key,
-    options::default_db_options,
-};
+use index::port::{IndexDb, IndexSnapshot, IndexWriteBatch, RowCursor, codec::encode_key};
 use index::{Error, Result, StrataIndex};
 use rocksdb::{
-    DBAccess, DBRawIteratorWithThreadMode, DBWithThreadMode, MultiThreaded, ReadOptions, WriteBatch,
-    WriteOptions,
+    DBAccess, DBRawIteratorWithThreadMode, DBWithThreadMode, MultiThreaded, ReadOptions,
+    WriteBatch, WriteOptions,
 };
 use serde::Serialize;
 use std::sync::Arc;
@@ -34,8 +30,6 @@ use typed_store::{
     Map as _,
     rocks::{DBMap, MetricConf, ReadWriteOptions, RocksDB, open_cf_opts},
 };
-
-const CF: &str = "port_compat";
 
 /// typed-store's metrics register lazily on first use.
 ///
@@ -47,17 +41,6 @@ fn init_typed_store_metrics() {
     INIT.call_once(|| {
         typed_store::DBMetrics::get();
     });
-}
-
-fn open_port(path: &std::path::Path) -> Arc<dyn IndexDb> {
-    Arc::new(
-        RocksBackend::open(
-            path,
-            Some(default_db_options()),
-            &[(CF.to_owned(), default_db_options())],
-        )
-        .unwrap(),
-    )
 }
 
 /// The port's key encoding must be byte-identical to the one that wrote every key on disk. The index

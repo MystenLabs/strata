@@ -2,13 +2,24 @@
 //!
 //! Opens the index RocksDB as a secondary instance, so it works while the store is running.
 //!
-//! Usage: dump_gc_summaries <index-dir> <cf-prefix> <secondary-dir> <clock-cutoff-epoch> [limit]
+//! `dump_gc_summaries <index-dir> <cf-prefix> <secondary-dir> <clock-cutoff-epoch> [limit]`
 
 use std::collections::BTreeMap;
 
 use core_types::{PlacementClass, SegmentFileState, SegmentGcSummary, SegmentId, SegmentState};
 use index::port::codec::{decode_key, decode_value};
 use rocksdb::{ColumnFamilyDescriptor, DBWithThreadMode, IteratorMode, MultiThreaded, Options};
+
+#[derive(Default)]
+struct ClassTotals {
+    count: usize,
+    total: u64,
+    live: u64,
+    ended: u64,
+    later: u64,
+    unknown: u64,
+    remainder: u64,
+}
 
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
@@ -169,7 +180,7 @@ fn main() {
     }
 
     // Aggregate by (placement, state) for live segments.
-    let mut by_class: BTreeMap<String, (usize, u64, u64, u64, u64, u64, u64)> = BTreeMap::new();
+    let mut by_class = BTreeMap::<String, ClassTotals>::new();
     let mut examples = Vec::new();
     for (id, state) in &states {
         if state.state == SegmentFileState::Deleted {
@@ -200,14 +211,14 @@ fn main() {
             .saturating_add(later)
             .saturating_add(summary.unknown_lifetime_bytes);
         let remainder = summary.live_bytes.saturating_sub(classified);
-        let entry = by_class.entry(class.clone()).or_default();
-        entry.0 += 1;
-        entry.1 += summary.total_bytes;
-        entry.2 += summary.live_bytes;
-        entry.3 += ended;
-        entry.4 += later;
-        entry.5 += summary.unknown_lifetime_bytes;
-        entry.6 += remainder;
+        let entry = by_class.entry(class).or_default();
+        entry.count += 1;
+        entry.total += summary.total_bytes;
+        entry.live += summary.live_bytes;
+        entry.ended += ended;
+        entry.later += later;
+        entry.unknown += summary.unknown_lifetime_bytes;
+        entry.remainder += remainder;
         let clock_live = summary.live_after_epoch(cutoff);
         if matches!(state.placement_class, PlacementClass::ExactEpoch(epoch) if epoch <= cutoff)
             && clock_live.bytes > 0
@@ -217,15 +228,16 @@ fn main() {
         }
     }
     println!("class / state: count total_MB live_MB ended_MB later_MB unknown_MB remainder_MB");
-    for (class, (n, total, live, ended, later, unknown, rem)) in &by_class {
+    for (class, stats) in &by_class {
         println!(
-            "  {class}: {n} {:.0} {:.0} {:.0} {:.0} {:.0} {:.0}",
-            *total as f64 / 1e6,
-            *live as f64 / 1e6,
-            *ended as f64 / 1e6,
-            *later as f64 / 1e6,
-            *unknown as f64 / 1e6,
-            *rem as f64 / 1e6
+            "  {class}: {} {:.0} {:.0} {:.0} {:.0} {:.0} {:.0}",
+            stats.count,
+            stats.total as f64 / 1e6,
+            stats.live as f64 / 1e6,
+            stats.ended as f64 / 1e6,
+            stats.later as f64 / 1e6,
+            stats.unknown as f64 / 1e6,
+            stats.remainder as f64 / 1e6
         );
     }
     println!("examples of expired exact-epoch segments still clock-live:");
