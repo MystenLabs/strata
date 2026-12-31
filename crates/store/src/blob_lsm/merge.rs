@@ -213,15 +213,16 @@ impl MergeOperator for BlobMergeWithRelocations {
                         )?;
                     }
                 }
-            } else if relocation.publish_lsn <= self.snapshot.materialized_through_lsn
-                && input_record_refs
-                    .get(&(relocation.shard, relocation.payload_lsn))
-                    .is_some_and(|record_ref| *record_ref != relocation.to)
+            } else if input_record_refs
+                .get(&(relocation.shard, relocation.payload_lsn))
+                .is_some_and(|record_ref| *record_ref != relocation.to)
                 && !expired_by_clock
             {
                 // GC may conservatively publish a copy whose tombstone, overwrite, or expiry had
-                // not reached the garbage log yet. Once a complete blob compaction proves that the
-                // payload identity is absent, retire the physical destination created by GC.
+                // not reached the garbage log yet. The payload entered this merge and did not
+                // survive it, so it is dead: retire the physical destination created by GC. When
+                // GC moved it does not matter, not even if that was after the last flush. No
+                // later pass will see this payload again.
                 emit(terminal_garbage_record(
                     key,
                     relocation.publish_lsn,
