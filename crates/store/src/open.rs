@@ -224,6 +224,8 @@ impl StrataStore {
             obsolete: Vec::new(),
             patch_bytes_floor: config.lsm_compaction_patch_bytes,
             sweep_credits: HashMap::new(),
+            #[cfg(test)]
+            view_hook: None,
         };
         let lsm_compact_handle = thread::Builder::new()
             .name(format!("strata-lsm-compact-{}", config.namespace))

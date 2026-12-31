@@ -468,6 +468,19 @@ pub(crate) struct LsmCompactor {
     /// Per partition: the newest epoch transition the cold-base sweep has been credited for, and
     /// how many base re-reads remain from that credit.
     pub(crate) sweep_credits: HashMap<u32, (StrataLsn, usize)>,
+    /// Lets a test act at a chosen point of a pass's start.
+    #[cfg(test)]
+    pub(crate) view_hook: Option<Box<dyn FnMut(RelocationViewStep) + Send>>,
+}
+
+/// The two ends of the interval in which a pass fixes its relocation view.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelocationViewStep {
+    /// The watermark is sampled and the pass is registered; the scan is not pinned yet.
+    Sampled,
+    /// The relocation scan is pinned.
+    Pinned,
 }
 
 impl LsmCompactor {
@@ -572,10 +585,10 @@ impl LsmCompactor {
     /// One blob-LSM compaction pass, from admission to installed manifest, in code order.
     ///
     /// Admission and thresholds. A pass excludes nothing: GC keeps reconciling and activating
-    /// relocations while it runs. What the pass does first is note the relocation LSM's last
-    /// sequence, its *watermark*, and register itself with the relocation activation table, so
-    /// that every activation newer than the watermark is kept until the pass has published (see
-    /// the redirect step below). Then `blob_compaction_shape` decides from
+    /// relocations while it runs. What the pass does first is register itself with the relocation
+    /// activation table at the newest relocation it can read, its *watermark*, so that every
+    /// activation newer than the watermark is kept until the pass has published (see the redirect
+    /// step below). Then `blob_compaction_shape` decides from
     /// pressure alone: the patch tier goes into the base only once it reaches a fixed fraction of
     /// the base (or the configured floor while the base is small), and otherwise a run of
     /// comparably sized consecutive patches is merged among itself. With random keys every patch
@@ -633,21 +646,29 @@ impl LsmCompactor {
         Ok(())
     }
 
-    fn compact_partition(&mut self, lsm: &Lsm, partition: u32, force: bool) -> Result<()> {
+    pub(crate) fn compact_partition(
+        &mut self,
+        lsm: &Lsm,
+        partition: u32,
+        force: bool,
+    ) -> Result<()> {
         let pause_lock = Arc::clone(&self.compaction_pause_lock);
         let _pause_guard = pause_lock.read();
         // The relocation view this pass heals against ends here. Whatever GC activates from now
         // until the frame below is published is invisible to the merge and is redirected at
         // publication instead; the registration keeps those activations available until then.
-        let relocation_watermark = self
-            .relocations
-            .upgrade()
-            .map(|relocations| relocations.lsm().last_lsn())
-            .transpose()?
-            .flatten()
-            .unwrap_or_default();
         let activations = Arc::clone(&self.relocation_activations);
-        let _pass_registration = activations.begin_pass(relocation_watermark);
+        let pass_registration = activations.begin_pass(|| {
+            self.relocations
+                .upgrade()
+                .and_then(|relocations| relocations.lsm().last_visible_lsn())
+                .unwrap_or_default()
+        });
+        let relocation_watermark = pass_registration.watermark();
+        #[cfg(test)]
+        if let Some(hook) = &mut self.view_hook {
+            hook(RelocationViewStep::Sampled);
+        }
         let manifest = lsm.manifest();
         let published_lsn = self.index.get_committed_lsn()?;
         let mut compaction_manifest = (*manifest).clone();
@@ -791,6 +812,10 @@ impl LsmCompactor {
                 .transpose()?,
             _ => None,
         };
+        #[cfg(test)]
+        if let Some(hook) = &mut self.view_hook {
+            hook(RelocationViewStep::Pinned);
+        }
         let mut garbage = GarbageSpool::new(
             self.garbage_log_dir
                 .parent()

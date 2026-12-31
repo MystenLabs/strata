@@ -509,19 +509,23 @@ impl GcExecutor {
             if let Err(error) = batch.write_with_sync(true).map_err(Error::from) {
                 return Err(GcPublishCommitError::IndexCommit(error));
             }
-            // Still under the publication lock: a compaction pass that publishes after this
-            // point redirects the events it aimed at these sources to the new copies.
+            let installed = self
+                .relocations
+                .lsm()
+                .reload_manifest(|| read_relocation_lsm_manifest(&self.index))
+                .map_err(Error::from)
+                .map_err(GcPublishCommitError::IndexCommit);
+            // After the new view is installed, because nothing is kept when no pass is in flight:
+            // a pass that starts later must be able to read these moves. Still under the
+            // publication lock, so a pass that publishes after this point redirects the events it
+            // aimed at these sources to the new copies.
             self.relocation_activations.record(
                 activation_sequence,
                 published_records
                     .iter()
                     .map(|record| (record.source.key.clone(), record.source.from, record.to)),
             );
-            self.relocations
-                .lsm()
-                .reload_manifest(|| read_relocation_lsm_manifest(&self.index))
-                .map_err(Error::from)
-                .map_err(GcPublishCommitError::IndexCommit)?;
+            installed?;
             self.durable_relocation_lsn
                 .fetch_max(activation_sequence, std::sync::atomic::Ordering::Release);
             Ok::<(), GcPublishCommitError>(())

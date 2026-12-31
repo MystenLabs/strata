@@ -23,6 +23,7 @@ use crate::{
 };
 
 mod garbage_log;
+mod relocation_view;
 mod submitted_batch_lsns;
 mod writer_cursor;
 
