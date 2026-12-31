@@ -140,25 +140,6 @@ impl BlockCache {
         }
     }
 
-    pub(crate) fn remove_table(&self, table_id: u64) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let removed = state
-            .entries
-            .extract_if(|key, _| key.table_id == table_id)
-            .map(|(_, block)| block.bytes.len())
-            .sum::<usize>();
-        state.bytes = state.bytes.saturating_sub(removed);
-        if removed > 0 {
-            // Purge the removed table's clock slots so future sweeps only visit live entries.
-            let mut clock = std::mem::take(&mut state.clock);
-            clock.retain(|key| state.entries.contains_key(key));
-            state.clock = clock;
-        }
-    }
-
     pub(crate) fn stats(&self) -> BlockCacheStats {
         let state = self
             .state
@@ -1253,6 +1234,40 @@ mod tests {
 
     fn base_writer(directory: &TempDir) -> TableWriter {
         TableWriter::create_base(directory.path(), "base.sst", 7, 2, "base-v1").unwrap()
+    }
+
+    /// Removing a table does not purge its cached blocks, so the clock has to: they must not hold
+    /// space once other tables' blocks need it.
+    #[test]
+    fn blocks_of_a_table_no_longer_read_are_evicted_first() {
+        let block = |table_id, i: u64| {
+            (
+                BlockCacheKey {
+                    table_id,
+                    offset: i * 100,
+                },
+                [0_u8; 100],
+            )
+        };
+        let cache = BlockCache::new(400);
+        for i in 0..4 {
+            let (key, bytes) = block(1, i);
+            cache.insert(key, Arc::from(bytes));
+        }
+        assert_eq!(cache.stats().entries, 4);
+
+        // Table 1 is removed here. The replacement's blocks are inserted and read.
+        for i in 0..4 {
+            let (key, bytes) = block(2, i);
+            cache.insert(key, Arc::from(bytes));
+            assert!(cache.get(key).is_some());
+            assert!(cache.stats().bytes <= 400);
+        }
+        for i in 0..4 {
+            assert!(cache.get(block(1, i).0).is_none());
+            assert!(cache.get(block(2, i).0).is_some());
+        }
+        assert_eq!(cache.stats().evictions, 4);
     }
 
     #[test]
