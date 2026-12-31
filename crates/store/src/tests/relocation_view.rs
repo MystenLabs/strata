@@ -173,3 +173,61 @@ fn a_pass_starting_during_a_gc_publication_does_not_lose_the_move() {
     assert_ne!(first_copy.segment_id, second_copy.segment_id);
     assert_retired(&store, second_copy);
 }
+
+/// A tier merge folds patches without the base. It can hold a put whose record GC has already
+/// moved, and the delete of that put: it is then the last to know the record.
+#[test]
+fn a_tier_merge_retires_the_current_copy_of_a_moved_record() {
+    let dir = tempdir().unwrap();
+    let mut cfg = config(dir.path(), "default");
+    // One record per segment.
+    cfg.segment_max_bytes = TEST_RECORD_LEN * 2 - 1;
+    cfg.lsm_memtable_max_age = Duration::from_millis(20);
+    cfg.gc_workers_enabled = false;
+    let store = try_open_standalone_store(cfg, StrataStoreMetrics::default()).unwrap();
+    // Declared after the store: dropping the store joins the compactors this lock holds still.
+    let pause = Arc::clone(&store.compaction_pause_lock);
+    let _paused = pause.write();
+    let key = BlobKey::new(b"blob-a".to_vec()).unwrap();
+    let flush = |lsn: StrataLsn| {
+        store.sync().unwrap();
+        wait_until("a patch", || {
+            store.published_lsn().unwrap() >= lsn
+                && store
+                    .lsm()
+                    .unwrap()
+                    .manifest()
+                    .materialized_through
+                    .is_some_and(|through| through >= lsn)
+        });
+    };
+
+    flush(store.put(&key, b"payload-a").unwrap());
+    let next = BlobKey::new(b"blob-b".to_vec()).unwrap();
+    flush(store.put(&next, b"payload-b").unwrap());
+    wait_for_segment_state(store.index(), FIRST_SEGMENT_ID, SegmentFileState::Sealed);
+    store.sync().unwrap();
+    let mut source = store
+        .index()
+        .get_segment_state(FIRST_SEGMENT_ID)
+        .unwrap()
+        .unwrap();
+    source.placement_class = PlacementClass::Spillover;
+    store.index().put_segment_state(&source).unwrap();
+    let copied = copy_for_next_move(&store);
+    let copy = destination_of(&store.publish_prepared_gc_copy(copied).unwrap(), &key);
+    flush(store.tombstone(&key).unwrap());
+    let last = BlobKey::new(b"blob-c".to_vec()).unwrap();
+    flush(store.put(&last, b"payload-c").unwrap());
+
+    let lsm = store.lsm().unwrap();
+    let patches = || lsm.manifest().partitions[&0].patches.len();
+    assert_eq!(patches(), 4);
+    let mut pass = compactor(&store);
+    pass.compact_partition(&lsm, 0, false).unwrap();
+    assert_eq!(patches(), 1, "the pass was a tier merge");
+    pass.compact_partition(&lsm, 0, true).unwrap();
+    assert_eq!(patches(), 0);
+
+    assert_retired(&store, copy);
+}

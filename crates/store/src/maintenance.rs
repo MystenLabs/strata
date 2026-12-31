@@ -798,8 +798,8 @@ impl LsmCompactor {
             epoch_changes,
             ..BlobCompactionSnapshot::default()
         };
-        // A tier merge heals nothing: its rows are younger than anything GC relocates, and with
-        // hashed keys the scan would walk the partition's whole relocation range on every merge.
+        // A tier merge heals nothing, and with hashed keys the scan would walk the partition's
+        // whole relocation range on every merge. It looks up the few records it retires instead.
         // Full passes and sweeps, which rewrite old rows, carry the scan.
         let relocation_max_lsn = if tier { 0 } else { relocation_watermark };
         let relocation_scan = match relocation_max_lsn {
@@ -822,7 +822,8 @@ impl LsmCompactor {
                 .expect("garbage log has a namespace directory"),
         )?;
         let (edit, healed_references) = if tier {
-            let merge = BlobMergeWithRelocations::new(relocation_scan, epoch_snapshot);
+            let merge =
+                BlobMergeWithRelocations::for_tier(self.relocations.upgrade(), epoch_snapshot);
             // One output per tier merge whatever its size, so tiers keep growing geometrically
             // instead of splitting into equal files that would be merged again and again.
             let edit = write_patch_compaction_streaming(
