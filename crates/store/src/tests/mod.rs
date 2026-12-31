@@ -3355,7 +3355,6 @@ async fn gc_prepare_plan_scans_real_segment_and_selects_live_records() {
     let tombstone_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
     wait_for_lsm_gc(&store, tombstone_lsn);
-    wait_for_lsm_gc(&store, tombstone_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {
         max_copy_bytes_per_plan: TEST_RECORD_LEN * 4,
@@ -3442,7 +3441,6 @@ async fn gc_copy_uses_planning_snapshot_overlay_across_concurrent_retirement() {
 
     let first_tombstone_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
-    wait_for_lsm_gc(&store, first_tombstone_lsn);
     wait_for_lsm_gc(&store, first_tombstone_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {
@@ -3709,7 +3707,6 @@ async fn gc_publish_empty_delete_plan_deletes_segment_file() {
     let tombstone_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
     wait_for_lsm_gc(&store, tombstone_lsn);
-    wait_for_lsm_gc(&store, tombstone_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {
         max_copy_bytes_per_plan: TEST_RECORD_LEN * 4,
@@ -3787,7 +3784,6 @@ async fn gc_publish_empty_delete_plan_batches_multiple_segment_files() {
     store.tombstone(&key_a).unwrap();
     let tombstone_lsn_b = store.tombstone(&key_b).unwrap();
     store.sync().unwrap();
-    wait_for_lsm_gc(&store, tombstone_lsn_b);
     wait_for_lsm_gc(&store, tombstone_lsn_b);
 
     let planner = GcPlanner::new(GcPlannerConfig {
@@ -4066,7 +4062,6 @@ async fn gc_worker_count_broadcasts_request_to_parallel_workers() {
     let tombstone_lsn_b = store.tombstone(&key_b).unwrap();
     store.sync().unwrap();
     wait_for_lsm_gc(&store, tombstone_lsn_b);
-    wait_for_lsm_gc(&store, tombstone_lsn_b);
     assert_eq!(store.store.gc_txs.len(), 2);
 
     store.request_gc().unwrap();
@@ -4267,7 +4262,6 @@ async fn join_multiple_fully_evacuates_and_deletes_every_source() {
     let last_tombstone_lsn = store.tombstone(&keys[2]).unwrap();
     store.sync().unwrap();
     wait_for_lsm_gc(&store, last_tombstone_lsn);
-    wait_for_lsm_gc(&store, last_tombstone_lsn);
 
     let source_ids = [live_left.segment_id, live_right.segment_id];
     let source_paths = source_ids.map(|segment_id| {
@@ -4425,7 +4419,6 @@ async fn dead_ref_pack_evacuates_and_deletes_every_source_in_one_publication() {
     store.tombstone(&keys[0]).unwrap();
     let last_tombstone_lsn = store.tombstone(&keys[2]).unwrap();
     store.sync().unwrap();
-    wait_for_lsm_gc(&store, last_tombstone_lsn);
     wait_for_lsm_gc(&store, last_tombstone_lsn);
 
     // DeadRef leaves ingest segments to L0, so present both sources as spillover.
@@ -4879,7 +4872,6 @@ async fn gc_publish_pre_commit_failure_removes_renamed_output_segment() {
     let tombstone_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
     wait_for_lsm_gc(&store, tombstone_lsn);
-    wait_for_lsm_gc(&store, tombstone_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {
         max_copy_bytes_per_plan: TEST_RECORD_LEN * 4,
@@ -4982,7 +4974,6 @@ async fn gc_publish_tombstoned_pending_copy_retires_destination_after_forwarding
     let tombstone_a_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
     wait_for_lsm_gc(&store, tombstone_a_lsn);
-    wait_for_lsm_gc(&store, tombstone_a_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {
         max_copy_bytes_per_plan: TEST_RECORD_LEN * 4,
@@ -5062,7 +5053,6 @@ async fn gc_publish_pending_epoch_change_expires_relocated_destination() {
 
     let tombstone_a_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
-    wait_for_lsm_gc(&store, tombstone_a_lsn);
     wait_for_lsm_gc(&store, tombstone_a_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {
@@ -5180,7 +5170,6 @@ async fn gc_publish_forwards_lagging_lifetime_then_retires_destination() {
 
     let tombstone_a_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
-    wait_for_lsm_gc(&store, tombstone_a_lsn);
     wait_for_lsm_gc(&store, tombstone_a_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {
@@ -6360,7 +6349,6 @@ async fn gc_activates_with_unswept_garbage_case(expired: bool) {
 
     let tombstone_a_lsn = store.tombstone(&key_a).unwrap();
     store.sync().unwrap();
-    wait_for_lsm_gc(&store, tombstone_a_lsn);
     wait_for_lsm_gc(&store, tombstone_a_lsn);
 
     let planner = GcPlanner::new(GcPlannerConfig {

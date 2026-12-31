@@ -4,7 +4,7 @@
 //! Every fact GC ever learns about dead bytes travels through this file. Blob LSM compaction and
 //! GC publication append events (Retired, Expired, SetLifecycle) to one *global* append-only log —
 //! in the running example from the store crate, the frame retiring A@S7 and D@S7 lands here at
-//! publication time. The sweeper then reads the global log frame by frame (read_next) and appends
+//! publication time. The sweeper then reads the global log in bounded batches (read_batch) and appends
 //! each event into the *segment-local* log sitting beside the segment file it describes
 //! (S7's `.glog`). Folding a segment's local log plus its authoritative RocksDB summary produces
 //! the SegmentGcOverlay (fold_segment_garbage) — the view the GC planner ranks segments by and

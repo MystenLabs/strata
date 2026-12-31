@@ -4,28 +4,26 @@
 BlobDB. It is intentionally separate from `bench`, whose cases isolate individual storage
 operations.
 
-The default `--lifetime-mode retention` runs four roles concurrently:
+For the workloads used in the [Strata paper](../../docs/strata.pdf), see the [benchmark guide](../../docs/benchmarks.md).
 
-- writer threads greedily consume the remaining service budget; an AIMD controller raises their
-  admitted concurrency while the read and delete obligations are healthy and cuts it when they are
-  not;
-- delete threads retire every successfully written key after `--retention`, measured from put
-  acknowledgement;
-- read threads maintain a fixed aggregate request rate and validate a configured mixture of live
-  and deleted keys against the client reference model;
-- a sampler measures apparent database bytes, allocated filesystem blocks, file count, free
-  filesystem space, and space amplification.
+## Workloads
 
-`--lifetime-mode epoch` changes the lifecycle portion of the workload. Every successful put is
-assigned a deterministic uniformly random end epoch from the next `--future-epochs` epochs. The
-default is a five-minute epoch and a 52-epoch future window. Strata receives `SetBlobLifetime`
-followed by `Put` in one writer batch, then advances its native epoch at each boundary. BlobDB has
-no epoch primitive, so the harness advances an in-memory logical clock and its delete workers write
-one point tombstone per expired key. Strata writes no client tombstones in this mode.
+In the default retention mode, writers share a budget. The controller increases
+concurrency when the read and delete targets are met and backs off when they slip.
+Readers validate live and deleted keys against a client-side model. A sampler tracks
+allocated blocks, apparent file sizes and free space throughout the run.
 
-The BlobDB expiry queue is intentionally an optimistic lower bound: it lives in benchmark memory.
-A production implementation would persist an ordered expiry index and rebuild or recover it after a
-restart, adding metadata writes and recovery work that this benchmark does not charge to BlobDB.
+- **Retention.** Delete workers issue tombstones after `--retention`, measured from
+  acknowledgment. Set `--retention-jitter-percent 50` to spread deletions uniformly
+  from half to one and a half times that interval. The default has zero jitter.
+- **Epoch.** Use `--lifetime-mode epoch` to assign a deterministic, uniformly random end
+  epoch per key. The default epoch lasts five minutes. The offset ranges from
+  `--min-future-epoch-offset` (1) through `--future-epochs` (52). Strata writes the
+  lifetime and payload in the same batch. The harness advances the clock at each
+  boundary. For BlobDB it keeps a queue in memory and issues point deletes at expiry.
+
+The in-memory queue gives BlobDB a favorable baseline. The comparison excludes the
+storage and writes a persistent expiry queue would require.
 
 The workload stops at `--duration`. The harness takes a terminal space snapshot, then performs no
 more client reads, writes, deletes, or explicit syncs during `--cleanup-grace`. Internal GC and
@@ -75,23 +73,21 @@ policy rather than the intended exact-epoch case.
 
 ## Example runs
 
-Build once:
+Build from the repository root. Set `BENCH_DIR` to a writable test directory on a volume
+with enough space for both runs. The rate controller can write much more than a fixed-rate test.
+For a small first run, use the [smoke test](../../docs/benchmarks.md#run-a-small-comparison).
 
 ```sh
-cargo build --release -p realistic-bench
+cargo build --release --locked --manifest-path crates/realistic-bench/Cargo.toml
+BENCH_DIR="$(mktemp -d)"
 ```
 
-Strata:
+Run Strata first.
 
 ```sh
-sudo env \
-  PATH="$HOME/.cargo/bin:$PATH" \
-  HOME="$HOME" \
-  RUSTUP_HOME="$HOME/.rustup" \
-  CARGO_HOME="$HOME/.cargo" \
-  target/release/realistic-bench \
+target/release/realistic-bench \
   --engine strata \
-  --root /opt/benchmark/realistic-strata \
+  --root "$BENCH_DIR/realistic-strata" \
   --duration 30m \
   --retention 5m \
   --cleanup-grace 10m \
@@ -110,20 +106,15 @@ sudo env \
   --control-interval 5s \
   --sync-interval 0 \
   --strata-gc true \
-  --metrics-listen 0.0.0.0:9184
+  --metrics-listen 127.0.0.1:9184
 ```
 
-BlobDB with the identical client workload:
+Run BlobDB with the same client workload.
 
 ```sh
-sudo env \
-  PATH="$HOME/.cargo/bin:$PATH" \
-  HOME="$HOME" \
-  RUSTUP_HOME="$HOME/.rustup" \
-  CARGO_HOME="$HOME/.cargo" \
-  target/release/realistic-bench \
+target/release/realistic-bench \
   --engine blobdb \
-  --root /opt/benchmark/realistic-blobdb \
+  --root "$BENCH_DIR/realistic-blobdb" \
   --duration 30m \
   --retention 5m \
   --cleanup-grace 10m \
@@ -147,7 +138,7 @@ sudo env \
   --rocksdb-high-pri-threads 4 \
   --rocksdb-low-pri-threads 1 \
   --rocksdb-blob-gc true \
-  --metrics-listen 0.0.0.0:9184
+  --metrics-listen 127.0.0.1:9184
 ```
 
 Do not add `--rocksdb-max-background-flushes` unless that tuning is intentionally part of the
@@ -157,12 +148,12 @@ matching RocksDB's derived flush allocation.
 ## Epoch-lifetime comparison
 
 Use the same command for both engines, changing only `--engine`, `--root`, the metrics port, and
-engine-specific tuning. For example:
+engine-specific tuning. The example below uses the same build and `BENCH_DIR` as above.
 
 ```sh
-sudo target/release/realistic-bench \
+target/release/realistic-bench \
   --engine strata \
-  --root /opt/benchmark/lifetime-strata \
+  --root "$BENCH_DIR/lifetime-strata" \
   --lifetime-mode epoch \
   --epoch-duration 5m \
   --future-epochs 52 \
@@ -180,7 +171,7 @@ sudo target/release/realistic-bench \
   --sync-interval 0 \
   --segment-max-bytes 1GiB \
   --strata-gc true \
-  --metrics-listen 0.0.0.0:9184
+  --metrics-listen 127.0.0.1:9184
 ```
 
 For BlobDB, use `--engine blobdb`, a fresh root, another metrics port, and the desired RocksDB

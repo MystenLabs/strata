@@ -559,7 +559,7 @@ fn parse_sealed_integrity(value: &str) -> Result<SealedSegmentIntegrityPolicy, S
 }
 
 fn usage() -> &'static str {
-    "usage: cargo run -p bench --bin strata-shell -- [options]
+    "usage: cargo run --locked --manifest-path crates/bench/Cargo.toml --bin strata-shell -- [options]
 
 options:
   --root <path>

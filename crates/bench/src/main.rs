@@ -4745,7 +4745,7 @@ fn default_root_dir() -> PathBuf {
 }
 
 fn usage() -> &'static str {
-    "usage: cargo run -p bench --release -- [options]
+    "usage: cargo run --locked --manifest-path crates/bench/Cargo.toml --release -- [options]
 
 options:
   --case <segment-append|store-put|store-put-arc|store-get|store-delete|rocksdb-blobdb-put|rocksdb-blobdb-get|rocksdb-blobdb-get-pinned|rocksdb-blobdb-delete>

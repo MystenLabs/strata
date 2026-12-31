@@ -77,7 +77,6 @@ fn open_with_one_record(dir: &Path) -> (StandaloneStore, BlobKey) {
     let lsn = store.tombstone(&dead).unwrap();
     store.sync().unwrap();
     wait_for_lsm_gc(&store, lsn);
-    wait_for_lsm_gc(&store, lsn);
     (store, key)
 }
 

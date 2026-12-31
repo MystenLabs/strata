@@ -3,19 +3,16 @@ name = "port-compat"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/walrus-foundation/strata"
+repository = "https://github.com/MystenLabs/strata"
 publish = false
 
 # Deliberately its own workspace, excluded from the repository root. Everything here exists to check
 # Strata's storage port against `typed-store`, which lives inside the MystenLabs/walrus repository.
 # Keeping it out of the main workspace keeps that git dependency out of the main lockfile, so
-# building or testing Strata never fetches walrus, while the compatibility evidence is still run in
-# CI as its own step.
+# building or testing Strata never fetches walrus, and these checks run independently.
 [workspace]
 members = ["."]
 resolver = "3"
-
-[dependencies]
 
 [dev-dependencies]
 index = { path = "../index" }

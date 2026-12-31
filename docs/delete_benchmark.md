@@ -38,11 +38,12 @@ any remaining steady mutations durable.
 
 ## Recommended idle runs
 
-Run engines one at a time against fresh roots with the same payload, key count, deletion manifest,
-sync cadence, duration, and sample times.
+Run these commands from the repository root. Change `/benchmark` to a writable test volume.
+Each run loads about 98 GiB of payload before reclamation. Allow extra room for metadata and
+rewrites. Run the engines separately with fresh directories and identical workload settings.
 
 ```shell
-cargo run -p bench --release -- \
+cargo run --locked --manifest-path crates/bench/Cargo.toml --release -- \
   --case store-delete \
   --root /benchmark/strata-delete-idle \
   --ops 100000 \
@@ -57,7 +58,7 @@ cargo run -p bench --release -- \
   --sync-every 1000 \
   --metrics-drain-seconds 0
 
-cargo run -p bench --release -- \
+cargo run --locked --manifest-path crates/bench/Cargo.toml --release -- \
   --case rocksdb-blobdb-delete \
   --root /benchmark/blobdb-delete-idle \
   --ops 100000 \

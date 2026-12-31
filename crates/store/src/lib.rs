@@ -81,6 +81,7 @@
 //! ```text
 //! get_blob
 //!   -> merge the blob's LSM operands into its current state
+//!   -> resolve the version through the relocation cache or tree if its segment is gone
 //!   -> SegmentReader::read_record
 //!   -> verify record key
 //!   -> verify full-record checksum unless ReadOptions disables it
@@ -107,23 +108,15 @@
 //!
 //! Blob-LSM compaction emits terminal transitions into the global garbage log; the sweeper folds
 //! them into per-segment summaries and local garbage logs. GC plans and copies from that state and
-//! revalidates every copied record against the current blob LSM before publication.
+//! rechecks staged copies against swept segment overlays before publishing a relocation table.
+//! Forwarding routes carry pending garbage records to their new locations.
 //!
-//! # Module map
+//! # Where to start
 //!
-//! This file keeps the crate's data model — the `StrataStore` handle, the `WriteCoordinator`
-//! state, `StoreHalt`, and the tuning constants — so private fields stay visible to every
-//! submodule. Behavior lives in the modules:
-//!
-//! - [`store`]: runtime API of `StrataStore` (writes, shards, epochs, sync, shutdown)
-//! - [`open`] / [`recovery`]: `StrataStore::open`, config validation, crash recovery
-//! - [`batch`]: the write protocol between `StrataStore` and the writer thread
-//! - [`writer`]: the foreground commit, rollover, and sync coordinator
-//! - [`gc`]: GC worker admission, copy execution, publication, and output accounting
-//! - [`maintenance`]: background workers (garbage-log sweeper, LSM flusher/compactor)
-//! - [`read`]: point reads and blob streaming
-//! - [`seal`]: segment sealing; [`wal`] / [`wal_format`]: the store WAL
-//! - [`segment_state`] / [`fs_util`] / [`layout`]: shared segment-row and filesystem helpers
+//! Open a namespace with [`StrataStore::open`] and [`StrataStoreConfig::new`]. Register a shard
+//! with [`StrataStore::add_shard`], then write individual blobs with [`StrataStore::put`] or group
+//! mutations in a [`StrataBatch`]. Use [`StrataStore::get_from_shard`] for a specific shard.
+//! [`StrataStore::sync`] establishes a durable checkpoint.
 mod batch;
 pub mod blob_lsm;
 mod config;
@@ -317,7 +310,7 @@ pub struct StrataStore {
     /// tests do, to hold the compactor still while they stage a scenario. parking_lot's lock so a
     /// waiting writer is admitted after the pass in progress rather than losing the wake-up race
     /// to the compactor's immediate re-acquire at the next partition boundary.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) compaction_pause_lock: Arc<parking_lot::RwLock<()>>,
     /// Relocations GC activated while a compaction pass was in flight; see
     /// `relocation::RelocationActivations`.

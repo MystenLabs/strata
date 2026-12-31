@@ -216,7 +216,7 @@ impl SegmentWriter {
             });
         }
         if let Some(sha256) = &mut self.sha256 {
-            sha256.update(&encoded_record.header);
+            sha256.update(encoded_record.header);
             sha256.update(encoded_record.payload);
             sha256.update(encoded_record.key);
         }

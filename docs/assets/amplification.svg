@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 346" width="1000" height="346" role="img" aria-labelledby="title desc">
+  <title id="title">Device writes and space amplification at 12,800 puts per second</title>
+  <desc id="desc">At random deletion times, Strata writes 2.90 times the client payload versus 5.95 for BlobDB-4 at about 1.19 times the live data size. With known expiry, Strata writes 2.3 versus 5.2 times the payload, at 1.084 versus 1.197 times live size.</desc>
+  <rect width="1000" height="346" rx="16" fill="#f1f6fb"/>
+  <g font-family="Inter, Helvetica Neue, Arial, sans-serif" fill="#102945" font-size="20">
+    <g font-size="18" fill="#41536d" font-weight="bold">
+      <text x="32" y="39">Workload</text><text x="237" y="39">Engine</text>
+      <text x="364" y="39">Device writes / client payload</text>
+      <text x="897" y="39" text-anchor="middle">Space amp.</text>
+    </g>
+    <path d="M32 58h936M32 195h936" stroke="#cad7e4" stroke-width="1.5"/>
+    <g font-size="22" font-weight="bold">
+      <text x="32" y="121">Random deletes</text>
+      <text x="32" y="261">Known expiry</text>
+    </g>
+    <g font-size="17" fill="#41536d">
+      <text x="32" y="145">35–105 minutes</text>
+      <text x="32" y="285">20–50 epochs ahead</text>
+    </g>
+    <!-- Table 4 (40% threshold) and Table 5 (Lazy). All bars start at zero, 60 units per multiple. -->
+    <g font-weight="bold" fill="#076d6a">
+      <text x="237" y="108">Strata</text>
+      <rect x="364" y="84" width="174" height="33" rx="5" fill="#0e9187"/>
+      <text x="553" y="108">2.90×</text><text x="897" y="108" text-anchor="middle">1.192×</text>
+      <text x="237" y="247">Strata</text>
+      <rect x="364" y="223" width="138" height="33" rx="5" fill="#0e9187"/>
+      <text x="517" y="247">2.3×</text><text x="897" y="247" text-anchor="middle">1.084×</text>
+    </g>
+    <text x="237" y="160">BlobDB-4</text>
+    <rect x="364" y="136" width="357" height="33" rx="5" fill="#5871a1"/>
+    <text x="736" y="160">5.95×</text><text x="897" y="160" text-anchor="middle">1.188×</text>
+    <text x="237" y="299">BlobDB-4</text>
+    <rect x="364" y="275" width="312" height="33" rx="5" fill="#5871a1"/>
+    <text x="691" y="299">5.2×</text><text x="897" y="299" text-anchor="middle">1.197×</text>
+  </g>
+</svg>

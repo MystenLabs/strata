@@ -447,6 +447,7 @@ impl StrataStore {
             gc_handles,
             gc_publish_cleanup_lock,
             garbage_publish_lock,
+            #[cfg(test)]
             compaction_pause_lock,
             relocation_activations,
             durable_relocation_lsn,
@@ -552,17 +553,20 @@ fn open_lsm_with_options(
     Ok(Arc::new(lsm))
 }
 
+/// The recovered log, replayable mutations for both trees and the file sync workers.
+type RecoveredStoreWal = (
+    Wal,
+    Vec<(StrataLsn, LsmMutation)>,
+    Vec<RelocationEntry>,
+    Vec<JoinHandle<()>>,
+);
+
 pub(crate) fn open_store_wal(
     config: &StrataStoreConfig,
     index: &StrataIndex,
     next_lsn: StrataLsn,
     checkpoint: Option<StoreCheckpoint>,
-) -> Result<(
-    Wal,
-    Vec<(StrataLsn, LsmMutation)>,
-    Vec<RelocationEntry>,
-    Vec<JoinHandle<()>>,
-)> {
+) -> Result<RecoveredStoreWal> {
     let (sync_tx, syncer) = file_sync_channel();
     let mut sync_handles = Vec::with_capacity(LSM_FILE_SYNC_WORKERS);
     for worker in 0..LSM_FILE_SYNC_WORKERS {
