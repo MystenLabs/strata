@@ -1,7 +1,8 @@
 //! Foreground batch commit path: batch preparation, segment append, and the
 //! atomic index metadata commit.
 //! One writer thread, one LSN sequence: prepare_batch reserves a contiguous range, so a batch's ops can never interleave with another writer's.
-//! Fixed publication order — segment bytes → store WAL → LSM memtable → writer frontier — and the frontier update is the commit point.
+//! Fixed publication order — segment bytes → store WAL → writer frontier → LSM memtable. The frontier update is the commit point; the memtable
+//! comes after it so that a reader never finds a record whose segment is not registered yet.
 //! For an ordinary group that update is one write to the writer cursor; a group that also rolls a segment, changes the epoch or
 //! records a caller's LSN key writes one RocksDB batch instead (see `writer_cursor`).
 //! Committed ≠ durable: when the caller gets its LSN back, the write is visible and ordered, but only a later sync (or the periodic durability publish) makes it crash-proof. Callers needing durability gate on published_lsn() >= lsn
@@ -9,7 +10,7 @@
 //! This is a *group* commit path. The writer loop, on picking up one Batch command, greedily
 //! drains every further Batch already sitting in the queue (up to the grouped-operation and
 //! grouped-payload caps in mod.rs) and hands the whole vector here. The point is amortization:
-//! N waiting callers cost one store-WAL append, one blob-LSM write, and one frontier update —
+//! N waiting callers cost one store-WAL append, one frontier update, and one blob-LSM write —
 //! instead of N of each — while each caller still gets its own response, its own LSNs, and its
 //! own metrics.
 //!
@@ -36,7 +37,7 @@ use crate::{
 };
 
 impl WriteCoordinator {
-    /// Commits queued foreground batches together in segment, WAL, LSM, then RocksDB order.
+    /// Commits queued foreground batches together in segment, WAL, RocksDB, then LSM order.
     ///
     /// Preparation assigns a contiguous LSN range. Payload operations append to the active segment,
     /// rolling it first when needed. Every operation is appended to the store WAL, keyed mutations
@@ -65,18 +66,21 @@ impl WriteCoordinator {
     /// op kind: exactly one store-WAL entry at its LSN, and for keyed ops (Put, SetBlobLifetime,
     /// Tombstone) one blob-LSM mutation routed to its hash partition (partition_for_key over the
     /// raw key — the same routing the relocation LSM must mirror). IncrementEpoch is the one
-    /// RocksDB-only op: a bare Epoch WAL entry, no LSM row. The phase ends with the two amortized
-    /// writes — one WAL append and one LSM write_batch for the entire group — and notes whether
-    /// the LSM rolled a memtable. `failure_context` is threaded through every step so a halt names
+    /// RocksDB-only op: a bare Epoch WAL entry, no LSM row. The phase ends with one WAL append
+    /// for the entire group; the LSM mutations are collected and applied in phase 3.
+    /// `failure_context` is threaded through every step so a halt names
     /// the exact sub-step that failed. Any error here is tier two: orphaned-byte accounting, halt,
     /// and fail_batch_group for everyone.
     ///
     /// Phase 3 — the commit point. Pending rollovers are taken (a roll staged in phase 2 commits
     /// exactly once, atomically with the records that already reference the new segment) and
     /// commit_write_group advances the writer's frontier: one cursor write, or one RocksDB batch
-    /// when the group needs the index. Success makes every LSN in the group
-    /// visible at once; failure is fatal exactly like phase 2, because the WAL and LSM now hold
-    /// state the index refused to acknowledge.
+    /// when the group needs the index. Then one LSM write_batch makes every LSN in the group
+    /// visible to readers at once, and the frontier other threads read advances. The rows come
+    /// first so that a reader never finds a record whose segment is not registered yet; the
+    /// memtable is volatile, so a crash between the two leaves what a crash after both leaves.
+    /// A failure of either step is fatal exactly like phase 2, because the WAL now holds state
+    /// the store did not finish publishing.
     ///
     /// Phase 4 — post-commit bookkeeping, no failures left that can reject a caller. The LSM
     /// flusher is nudged if a memtable rolled; gauges update (active segment, next_lsn = 103, and
@@ -173,7 +177,7 @@ impl WriteCoordinator {
         let mut lsm_writes = Vec::new();
         let mut wal_entries = Vec::new();
         let mut failure_context = "grouped batch commit";
-        let write_result = (|| -> Result<bool> {
+        let write_result = (|| -> Result<()> {
             for (batch_index, (_, prepared, profile)) in prepared_batches.iter_mut().enumerate() {
                 for op in &mut prepared.ops {
                     let lsn = op.lsn();
@@ -264,24 +268,19 @@ impl WriteCoordinator {
 
             failure_context = "store WAL append";
             self.wal.append(&wal_entries)?;
-            failure_context = "blob LSM apply";
-            let result = self.lsm.write_batch(lsm_writes)?;
-            Ok(!result.rolled_memtables.is_empty())
+            Ok(())
         })();
 
-        let rolled_memtable = match write_result {
-            Ok(rolled_memtable) => rolled_memtable,
-            Err(error) => {
-                self.halt_submit_batch_failure(
-                    failure_context,
-                    &error,
-                    appended_records,
-                    appended_bytes,
-                );
-                self.fail_batch_group(prepared_batches, started);
-                return;
-            }
-        };
+        if let Err(error) = write_result {
+            self.halt_submit_batch_failure(
+                failure_context,
+                &error,
+                appended_records,
+                appended_bytes,
+            );
+            self.fail_batch_group(prepared_batches, started);
+            return;
+        }
 
         let pending_rollovers = self.take_pending_rollovers();
         let commit_started = Instant::now();
@@ -308,6 +307,27 @@ impl WriteCoordinator {
             self.fail_batch_group(prepared_batches, started);
             return;
         }
+
+        // Only now do the group's mutations enter the blob LSM, where readers find them. A put
+        // that opened a new segment is therefore never visible before the row that registers
+        // its segment: a reader that resolved it earlier found no segment state and reported
+        // the key missing. The frontier other threads read moves last, so it never runs ahead
+        // of what the LSM shows.
+        let rolled_memtable = match self.lsm.write_batch(lsm_writes) {
+            Ok(result) => !result.rolled_memtables.is_empty(),
+            Err(error) => {
+                let error = Error::from(error);
+                self.halt_submit_batch_failure(
+                    "blob LSM apply",
+                    &error,
+                    appended_records,
+                    appended_bytes,
+                );
+                self.fail_batch_group(prepared_batches, started);
+                return;
+            }
+        };
+        self.publish_visible_next_lsn();
         self.metrics.record_commit_group(prepared_batches.len());
 
         self.request_lsm_flush(rolled_memtable);
@@ -651,7 +671,7 @@ impl WriteCoordinator {
             batch.write()?;
             self.index_next_lsn = next_lsn;
         }
-        self.advance_next_lsn(next_lsn)
+        self.record_next_lsn(next_lsn)
     }
 
     /// Adds the writer's two rows to an index batch: the active segment's state and `NextLsn`.
@@ -671,15 +691,27 @@ impl WriteCoordinator {
     /// Advances the writer's frontier: in memory, in the cursor file, and for other threads. A
     /// commit that needed the index has already written the index rows and `index_next_lsn`.
     pub(crate) fn advance_next_lsn(&mut self, next_lsn: StrataLsn) -> Result<()> {
+        self.record_next_lsn(next_lsn)?;
+        self.publish_visible_next_lsn();
+        Ok(())
+    }
+
+    /// Records the writer's frontier in memory and in the cursor file, without telling other
+    /// threads. A write group does this before its mutations enter the blob LSM and calls
+    /// [`Self::publish_visible_next_lsn`] after.
+    fn record_next_lsn(&mut self, next_lsn: StrataLsn) -> Result<()> {
         self.next_lsn = next_lsn;
         self.cursor.write(&WriterCursorRecord::new(
             self.index_next_lsn,
             next_lsn,
             &self.active_segment_state,
-        ))?;
+        ))
+    }
+
+    /// Tells other threads that every operation below the recorded frontier is visible.
+    fn publish_visible_next_lsn(&self) {
         self.visible_next_lsn
-            .store(next_lsn, std::sync::atomic::Ordering::Release);
-        Ok(())
+            .store(self.next_lsn, std::sync::atomic::Ordering::Release);
     }
 
     /// Returns the active generation key for a shard that can accept writes.

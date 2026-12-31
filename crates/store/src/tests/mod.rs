@@ -6353,3 +6353,45 @@ async fn tracked_delete_key_batch_preserves_order_and_replays_after_reopen() {
     assert_eq!(store.get_from_shard(10, &key).unwrap(), None);
     store.sync().unwrap();
 }
+
+/// A put that opens a new segment must not be readable before the segment is registered: a read
+/// that resolved it in between found no segment state and reported an existing key missing.
+#[test]
+fn an_overwritten_key_is_never_missing_while_its_segment_rolls_over() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let dir = tempdir().unwrap();
+    let mut cfg = config(dir.path(), "default");
+    cfg.gc_workers_enabled = false;
+    // About seven records per segment, so the writer rolls over all the time.
+    cfg.segment_max_bytes = 8 << 10;
+    let store = try_open_standalone_store(cfg, StrataStoreMetrics::default()).unwrap();
+    let payload = vec![7_u8; 1 << 10];
+    let keys = (0..150)
+        .map(|i| BlobKey::new(format!("key-{i:03}").into_bytes()).unwrap())
+        .collect::<Vec<_>>();
+    for key in &keys {
+        store.put(key, &payload).unwrap();
+    }
+
+    // Every key exists from here on. Readers follow the key being overwritten.
+    let current = AtomicUsize::new(0);
+    let missing = AtomicU64::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(key) = keys.get(current.load(Ordering::Acquire)) {
+                    if store.get(key).unwrap().is_none() {
+                        missing.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        for (i, key) in keys.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            store.put(key, &payload).unwrap();
+        }
+        current.store(keys.len(), Ordering::Release);
+    });
+    assert_eq!(missing.load(Ordering::Relaxed), 0);
+}
