@@ -304,3 +304,116 @@ fn a_tier_merge_retires_the_current_copy_of_a_moved_record() {
 
     assert_retired(&store, copy);
 }
+
+/// Everything at once: writers overwrite and delete, readers check what they get, GC workers move
+/// records, and both compactors run on their own threads. Once every key is deleted, no segment
+/// may count a live byte: a garbage event that missed a moved copy would leave some.
+///
+/// The two tests above cover the known races and run every time. This one looks for others, and
+/// is slow because every move syncs several files.
+#[test]
+#[ignore = "stress test, up to a few minutes where fsync is slow"]
+fn no_garbage_is_lost_while_every_background_thread_runs() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const KEYS: u32 = 400;
+    /// Relocation merges to run through before the check, and how long to wait for them.
+    const MERGES: f64 = 3.0;
+    const LIMIT: Duration = Duration::from_secs(240);
+
+    let dir = tempdir().unwrap();
+    let registry = Registry::new();
+    let metrics = StrataStoreMetrics::new(&registry, "default").unwrap();
+    let mut cfg = config(dir.path(), "default");
+    cfg.segment_max_bytes = 8 << 10;
+    cfg.lsm_memtable_max_age = Duration::from_millis(50);
+    cfg.gc_interval = Duration::from_millis(20);
+    cfg.gc_worker_count = 4;
+    cfg.gc_initial_worker_count = 4;
+    cfg.gc_planner_config = GcPlannerConfig {
+        min_reclaim_bytes: 1,
+        min_garbage_ratio_bps: 1_000,
+        min_l0_rewrite_useful_ratio_bps: 1,
+        ..GcPlannerConfig::default()
+    };
+    let store = try_open_standalone_store(cfg, metrics).unwrap();
+    let key = |i: u32| BlobKey::new(format!("key-{i:04}").into_bytes()).unwrap();
+    let payload = |i: u32| vec![i as u8; 300];
+    // The counter has no series until the first merge.
+    let merges = || {
+        registry
+            .gather()
+            .iter()
+            .filter(|family| family.name() == "strata_store_relocation_compaction_passes_total")
+            .flat_map(|family| family.get_metric())
+            .map(|metric| metric.get_counter().value())
+            .sum::<f64>()
+    };
+
+    let started = Instant::now();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| {
+        for writer in 0..2_u32 {
+            let (store, stop) = (&store, &stop);
+            scope.spawn(move || {
+                // Each writer owns half the keys. Every seventh operation deletes.
+                let mut step = writer;
+                while !stop.load(Ordering::Relaxed) {
+                    let i = (step.wrapping_mul(7919) % (KEYS / 2)) * 2 + writer;
+                    if step % 7 == 0 {
+                        store.tombstone(&key(i)).unwrap();
+                    } else {
+                        store.put(&key(i), &payload(i)).unwrap();
+                    }
+                    step = step.wrapping_add(1);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
+        for reader in 0..2_u32 {
+            let (store, stop) = (&store, &stop);
+            scope.spawn(move || {
+                let mut i = reader;
+                while !stop.load(Ordering::Relaxed) {
+                    if let Some(found) = store.get(&key(i % KEYS)).unwrap() {
+                        assert_eq!(found, payload(i % KEYS));
+                    }
+                    i = i.wrapping_add(17);
+                }
+            });
+        }
+        while merges() < MERGES && started.elapsed() < LIMIT {
+            thread::sleep(Duration::from_millis(50));
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    println!("{} relocation merges in {:?}", merges(), started.elapsed());
+    assert!(
+        merges() >= MERGES,
+        "the relocation compactor hardly ran: {} merges",
+        merges()
+    );
+
+    let mut last = 0;
+    for i in 0..KEYS {
+        last = store.tombstone(&key(i)).unwrap();
+    }
+    store.sync().unwrap();
+    wait_for_lsm_gc(&store, last);
+    let live = || {
+        store
+            .index()
+            .iter_segment_states()
+            .unwrap()
+            .into_iter()
+            .filter(|(_, state)| state.state != SegmentFileState::Deleted)
+            .map(|(id, _)| (id, segment_summary(store.index(), id).live_bytes))
+            .filter(|(_, bytes)| *bytes > 0)
+            .collect::<Vec<_>>()
+    };
+    let settled = Instant::now();
+    while !live().is_empty() && settled.elapsed() < PATIENCE {
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(live(), [], "segments still count deleted records as live");
+}
