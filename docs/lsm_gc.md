@@ -1,78 +1,67 @@
-# Blob-LSM Garbage Materialization
+# From a logical delete to free space
 
-The blob LSM is the authoritative logical index and the only producer of new logical garbage.
-There is no separate accounting log, worker, frontier, run store, or projection index.
+A delete changes what readers see immediately. Space returns to the filesystem later.
+The steps below follow a blob that shares its segment with other live records.
 
-## Write and durability path
+[Architecture](architecture.md) · [Sweeping and forwarding](parallel-sweep-and-gc-activation.md) · [Delete benchmark](delete_benchmark.md)
 
-```text
-foreground mutation
-  -> append payload bytes when needed
-  -> append an ordered blob-LSM WAL mutation
-  -> commit segment metadata and next_lsn
+## 1. Discover the obsolete version
 
-sync
-  -> fsync pending segment files and blob-LSM data
-  -> atomically publish the LSM checkpoint, segment durable offsets, and published_lsn
+The writer records a tombstone in the store WAL and applies it to the main LSM-tree.
+The [merge operator](../crates/store/src/blob_lsm/merge.rs) applies mutations in sequence
+order. Reads can now return a miss even though the payload bytes are still on disk.
 
-recovery
-  -> validate recoverable segment prefixes
-  -> preflight the committed LSM WAL target
-  -> promote a complete tail, or roll an incomplete unpublished tail back to published_lsn
-  -> publish the recovered LSM checkpoint
-```
+During compaction, the same merge rules identify obsolete versions. A full pass also
+consults the relocation tree so that a retirement can name the right physical copy.
+Overwrites, whole-key deletes, expired lifetimes and dropped shard generations can all
+make versions unreachable.
 
-The sealer makes immutable segment files durable but cannot advance `published_lsn` by itself. A
-matching blob-LSM checkpoint is required for that durability promise.
+## 2. Publish the evidence
 
-## Lazy garbage discovery
+Compaction stages garbage records in bounded frames. It syncs the new tables and log
+before [publishing the manifest edit and committed log position](../crates/index/src/publication.rs)
+in one RocksDB batch. A crash before that publication leaves no visible partial history.
 
-Blob-LSM compaction classifies the keys in its selected input range. It emits terminal garbage
-records for:
+The [sweeper](../crates/index/src/sweeper.rs) groups committed records by segment and
+writes segment-local logs. Once those files are durable, a single batch advances the sweep
+cursor and publishes the local offsets and summary changes. Each summary includes byte
+counts and an expiry histogram. The local log identifies the exact ranges.
 
-- overwritten payload versions;
-- tombstoned payload versions;
-- lifetimes whose end epoch is visible at the compaction snapshot;
-- shard generations whose durable drop LSN is visible at the compaction snapshot.
+## 3. Choose a segment
 
-Epoch expiry and mixed ingest-segment shard data are deliberately lazy. Strata does not perform a
-global rewrite or point-lookup sweep merely because an epoch advances or a shard is dropped. Cold
-keys remain conservatively unreclaimed until normal compaction visits them.
+The [planner](../crates/gc/src/planner.rs) uses summaries to rank possible actions.
+For unpredictable deletes, a rewrite must clear both the garbage-fraction and reclaimable-byte
+thresholds. For known lifetimes the planner can also sort a populated ingest file into
+expiry groups. A segment whose contents are all reclaimable needs no copying.
 
-Shard-owned retention segments take the fast path. A durable cleanup job fences the generation,
-waits for active readers and outstanding garbage-log work, then removes the generation's complete
-directory without inspecting every blob key. The cleanup job remains as the drop-LSN source of truth
-for later lazy compactions of mixed ingest data.
+The [copy worker](../crates/store/src/gc/copy.rs) scans the source in offset order and
+skips ranges known to be dead. Unclassified records remain eligible for copying, so a
+lagging sweep can cause extra work without making a live record disappear.
 
-## Garbage publication and physical GC
+## 4. Publish the move and retire the source
 
-```text
-blob-LSM compaction
-  -> append terminal records to the global garbage log
-  -> sync output tables and garbage records
-  -> atomically publish the new manifest
+The [publisher](../crates/store/src/gc/publish.rs) rechecks staged records against the
+swept state and filters copies that became obsolete. It writes surviving locations to an
+immutable relocation table. Activation commits the table and segment metadata together
+with routes for [garbage still waiting to be swept](parallel-sweep-and-gc-activation.md).
+This avoids a primary-index query for every record copied.
 
-garbage sweeper
-  -> fold records into segment-local garbage logs and compact summaries
-  -> publish the swept cursor only after those files are durable
+Once the relocation is durable, the source is empty and relevant readers have released
+their snapshots, a separate deletion plan can remove the file. Compaction will repair
+stale main-index references on a later pass.
 
-GC
-  -> plan from segment summaries
-  -> copy candidate live records
-  -> revalidate them against the current blob LSM
-  -> sync relocation and blob-LSM mutations
-  -> atomically publish relocation metadata, checkpoints, and published_lsn
-```
+## Why disk usage can lag
 
-This ordering keeps untouched or not-yet-swept bytes live by default. A segment becomes reclaimable
-only from durable garbage records and summaries.
+- A cold key can wait for compaction to discover an obsolete version.
+- A sweep can lag behind published garbage. Check the committed head and the sweep cursor.
+- A partly live file can stay below the rewrite threshold even after all client writes stop.
+- An exact-epoch file can be removed as a whole once expiry is safe. A lifetime extension
+  may keep records live beyond the original deadline.
+- Dropping a shard fences the old generation. [Shard cleanup](../crates/store/src/shard_gc.rs)
+  can remove its retention files together. Mixed ingest files still need per-record accounting.
 
-## Retired families
+## Older databases
 
-The projection engine's column families (`blob_versions`, `segment_ref_events`,
-`segment_gc_overlay`, `gc_relocations`, `unaccounted_lsn_ops`, `accounting_index`) and its
-`accounting-index` run/log directory are gone, along with the retired `strata-accounting` crate,
-its runtime APIs, configuration, metrics, and serialized helper types.
-
-Open no longer migrates or drops them: a database written by a version that still had those
-families is not readable by this one.
+The former projection engine used a separate accounting index and column families.
+The current open path does not migrate stores written with those retired families.
+Keep a compatible reader when working with a pre-migration database.

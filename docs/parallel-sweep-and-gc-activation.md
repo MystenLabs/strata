@@ -1,18 +1,21 @@
-# Parallel sweeping and GC activation without global catch-up
+# Parallel sweeping and GC activation
 
-GC activation previously held the garbage-publication mutex while sweeping the entire committed
-backlog. Compaction could merge SSTs but could not publish them until that drain finished. This
-change removes that drain and increases the throughput of the dedicated sweeper.
+[Garbage collection](lsm_gc.md) · [Sweeper](../crates/index/src/sweeper.rs) · [Forwarding routes](../crates/index/src/garbage_forwarding.rs)
+
+A collector can finish copying a segment while some retirements for that segment are
+still waiting in the global log. Draining the entire backlog under the publication lock
+would block later compactions. Strata processes bounded batches and records where to
+send outstanding events when a move becomes visible.
 
 ## Bounded map and reduce
 
-The coordinator locates frame boundaries in log order, up to 256 frames, 32,768 records, or 64 MiB
-of encoded data. Limits permit one oversized legacy frame because a committed frame cannot be
-split. Up to four workers read, checksum and decode independent frames. The coordinator restores
-frame order, follows any GC forwarding routes, and groups records by destination segment.
+The coordinator stops after 256 frames, 1,048,576 records or 64 MiB of encoded data,
+whichever limit it reaches first. The final frame can cross a size limit because the
+reader always takes a complete frame. Up to four workers read, checksum and decode independent
+frames. The coordinator restores frame order, follows any GC forwarding routes, and groups records by destination segment.
 
-Up to four reducers process different segment logs concurrently; each segment has exactly one
-writer in a batch. Reducers reuse validated writers and folded overlays, apply events in order,
+Up to four reducers process segment logs concurrently. Each segment has one writer per batch.
+Reducers reuse validated writers and folded overlays, apply events in order,
 and append once per segment. The existing filesystem sync precedes a single RocksDB commit of
 all segment positions, summary deltas, forwarding-route removals and the global cursor. No
 worker independently commits a cursor. All workers join on failure; successful partial appends
@@ -26,7 +29,7 @@ bounded groups even if the producer keeps the log nonempty.
 
 ## Activation with incomplete garbage knowledge
 
-GC copies and revalidates using the source overlays already available. It may conservatively
+GC copies and rechecks records using the source overlays already available. It may conservatively
 activate bytes that a pending event will later identify as garbage. Logical blob reads still
 resolve the blob's current version first; publishing a physical relocation does not resurrect a
 logical deletion.
@@ -64,7 +67,7 @@ relocation, released snapshots, and evidence that the source is empty. Clock-bas
 its conservative accounting frontier. Neither deletion nor expiry is allowed to guess that an
 unswept lifetime extension does not exist.
 
-A new `garbage_forwarding` column family holds pending routes. Existing stores create it on open;
+The `garbage_forwarding` column family holds pending routes. Existing stores create it on open;
 no payload or SST rewrite is needed. Do not downgrade to a writer that ignores these routes while
 any remain outstanding. Routes are temporary metadata proportional to copied records with
 outstanding sweep work. Activation can retain extra obsolete copies while sweeping lags; this is
@@ -78,9 +81,10 @@ retirement from reaching the destination, and actual GC activation with an uncha
 sweep cursor. A store test checks that a pending expiry at the durable foreground LSN cannot
 collide with GC's source-retirement marker.
 
-The ignored `sweep_reducer_throughput` benchmark compares the same pipeline with one and four
-workers: 32 segment histories of 20,000 events, then a 32,768-event incoming batch. A local debug
-build measured 13.80 s versus 3.99 s cold (3.45x), and 1.17 s versus 0.85 s warm (1.37x).
-These are local microbenchmarks, not Oregon HDD throughput or proof of steady-state catch-up.
-The cluster must still be measured for sweep rate, retained garbage, compaction publication,
-put p99 and completed blob writes under load.
+Run the [sweeper regression tests](../crates/index/tests/garbage_log_sweeper.rs) from
+the repository root. The optional throughput benchmark compares one and four workers.
+
+```sh
+cargo test --locked -p index --test garbage_log_sweeper
+cargo test --locked -p index --lib sweep_reducer_throughput -- --ignored --nocapture
+```

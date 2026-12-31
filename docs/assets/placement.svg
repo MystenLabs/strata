@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1000 262" width="1000" height="262" role="img" aria-labelledby="title desc">
+  <title id="title">Grouping records by expiry avoids copying survivors</title>
+  <desc id="desc">Four 100 MiB records arrive in one file. The collector puts A, C and D in one segment for epoch 40 and B in another for epoch 50. At epoch 40 it can reclaim 300 MiB without copying B again.</desc>
+  <defs>
+    <g id="early">
+      <rect width="56" height="52" y="5" rx="7" fill="#0a736f"/>
+      <rect width="56" height="52" rx="7" fill="#84ecda"/>
+    </g>
+    <g id="late">
+      <rect width="56" height="52" y="5" rx="7" fill="#b66832"/>
+      <rect width="56" height="52" rx="7" fill="#ffd18a"/>
+    </g>
+    <path id="arrow" d="M0 0h51m-10-10L51 0 41 10" fill="none" stroke="#7b91a8" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  </defs>
+  <rect width="1000" height="262" rx="16" fill="#f1f6fb"/>
+  <g font-family="Inter, Helvetica Neue, Arial, sans-serif" fill="#112540" text-anchor="middle">
+    <g font-size="24" font-weight="bold" letter-spacing="-.4">
+      <text x="167" y="43">Arrival order</text>
+      <text x="504" y="43">Group by expiry</text>
+      <text x="835" y="43">At epoch 40</text>
+    </g>
+    <g fill="#142e49">
+      <rect x="31" y="115" width="272" height="79" rx="14"/>
+      <rect x="387" y="70" width="208" height="79" rx="14"/>
+      <rect x="387" y="161" width="80" height="79" rx="14"/>
+      <rect x="720" y="161" width="80" height="79" rx="14"/>
+    </g>
+    <rect x="720" y="70" width="240" height="79" rx="14" fill="none" stroke="#7f97ad" stroke-width="2" stroke-dasharray="6 6"/>
+    <use xlink:href="#arrow" x="322" y="154"/>
+    <use xlink:href="#arrow" x="646" y="110"/>
+    <use xlink:href="#arrow" x="646" y="201"/>
+    <g font-size="26" font-weight="bold">
+      <g transform="translate(43 126)">
+        <use xlink:href="#early"/><text x="28" y="35">A</text>
+        <use xlink:href="#late" x="64"/><text x="92" y="35">B</text>
+        <use xlink:href="#early" x="128"/><text x="156" y="35">C</text>
+        <use xlink:href="#early" x="192"/><text x="220" y="35">D</text>
+      </g>
+      <g transform="translate(399 81)">
+        <use xlink:href="#early"/><text x="28" y="35">A</text>
+        <use xlink:href="#early" x="64"/><text x="92" y="35">C</text>
+        <use xlink:href="#early" x="128"/><text x="156" y="35">D</text>
+      </g>
+      <use xlink:href="#late" x="399" y="172"/><text x="427" y="207">B</text>
+      <use xlink:href="#late" x="732" y="172"/><text x="760" y="207">B</text>
+    </g>
+    <g fill="#405872" font-size="20">
+      <text x="167" y="228">100 MiB each</text>
+      <text x="619" y="117" font-weight="bold">40</text>
+      <text x="489" y="208" font-weight="bold">50</text>
+      <text x="840" y="117">300 MiB reclaimed</text>
+      <text x="884" y="208">B stays put</text>
+    </g>
+  </g>
+</svg>

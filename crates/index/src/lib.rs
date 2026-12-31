@@ -19,6 +19,7 @@
 //! | epoch_changes   | StrataLsn -> current Epoch                   |
 //! | batch_lsns      | opaque caller key -> submitted batch's last LSN |
 //! | lsm_manifests     | String -> lsm::Manifest                 |
+//! | garbage_forwarding | SegmentId -> pending garbage routes         |
 //! | garbage_log_positions | String -> lsm::GarbageLogPosition       |
 //! | segment_garbage_log_positions | SegmentId -> committed local file offset   |
 //! +-----------------+-----------------------------------------------+
@@ -31,7 +32,7 @@
 //!
 //! ```text
 //! strata/<namespace>/segment_states
-//! strata/<namespace>/segment_states
+//! strata/<namespace>/segment_gc_summaries
 //! ...
 //! ```
 
