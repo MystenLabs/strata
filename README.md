@@ -1,4 +1,4 @@
-# ![Strata — embedded blob storage for Rust](docs/assets/strata.svg)
+# Strata
 
 **[Read the paper (PDF)](docs/strata.pdf)** · [Quickstart](#quickstart) · [Using Strata](docs/README.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md)
 
