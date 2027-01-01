@@ -2,13 +2,9 @@
 
 **[Read the paper (PDF)](docs/strata.pdf)** · [Quickstart](#quickstart) · [Using Strata](docs/README.md) · [Architecture](docs/architecture.md) · [Benchmarks](docs/benchmarks.md)
 
-**Three blobs expire today. Why rewrite the fourth?**
-
 Strata is an embedded Rust blob store for data with different lifetimes. It appends blobs
-in arrival order and groups them by expiry during garbage collection. When the first group
-expires, Strata can delete its file and leave the longer-lived blob untouched.
-
-![Four records arrive in one file. A, C and D expire at epoch 40. Moving B into a separate file for epoch 50 lets Strata reclaim 300 MiB without moving B again.](docs/assets/placement.svg)
+in arrival order and groups them by expiry during garbage collection. When a group
+expires, Strata can delete its file without rewriting longer-lived blobs.
 
 **What if you don't know when a blob will expire?** Use ordinary deletes. Strata tracks
 dead bytes in each file and waits until a rewrite can reclaim enough space. In the
